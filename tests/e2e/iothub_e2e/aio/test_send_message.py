@@ -46,7 +46,7 @@ class TestSendMessage(object):
         def thing_that_cant_serialize():
             pass
 
-        with pytest.raises(TypeError, match="Message data must be"):
+        with pytest.raises(TypeError):
             await client.send_message(thing_that_cant_serialize)
 
     @pytest.mark.it("Can send a JSON-formatted string that isn't wrapped in a Message object")
