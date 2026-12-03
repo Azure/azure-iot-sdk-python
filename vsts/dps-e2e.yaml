@@ -10,7 +10,13 @@ pr:
     - '*'
 
 resources:
-- repo: self
+  repositories:
+  # AzIotSdkTest module, which creates the IoT Hub and DPS.
+  - repository: e2e_fx
+    type: github
+    name: Azure/iot-sdks-e2e-fx
+    ref: 72c8b9527c9fd7459e4cf8901ad68f7e1e7df3a2
+    endpoint: 'azure-iot-sdk-python-github'
 #Multi-configuration and multi-agent job options are not exported to YAML. Configure these options using documentation guidance: https://docs.microsoft.com/vsts/pipelines/process/phases
 
 stages:
@@ -20,7 +26,8 @@ stages:
     pool:
       vmImage: 'ubuntu-24.04'
     steps:
-    - checkout: none
+    - checkout: e2e_fx
+      path: e2e-fx
     - script: |
         RESOURCE_SUFFIX=$(tr -d '-' < /proc/sys/kernel/random/uuid)
         AZURE_RESOURCE_GROUP="iotpythondpse2e$RESOURCE_SUFFIX"
@@ -198,6 +205,28 @@ stages:
     - task: AzureCLI@2
       inputs:
         azureSubscription: 'iot hub sdk service connection'
+        scriptType: pscore
+        scriptLocation: inlineScript
+        inlineScript: |
+          $ErrorActionPreference = 'Stop'
+          Import-Module "$env:E2E_FX_ROOT/scripts/AzIotSdkTest/AzIotSdkTest.psd1"
+
+          # The hub takes only Microsoft Entra ID for its service APIs, so DPS is linked to it with the
+          # DPS system identity. Also grants the signed-in principal (this service connection) IoT Hub
+          # Data Contributor on the hub.
+          New-AzIotTestEnvironment -AzureLocation $env:AZURE_LOCATION -ResourceGroup $env:AZURE_RESOURCE_GROUP `
+            -IotHubName $env:AZURE_IOTHUB_NAME -DpsName $env:AZURE_DPS_NAME -DisableLocalAuth `
+            -DpsX509GroupEnrollmentDevices 0 -IotHubSymmKeyDevices 0 -IotHubX509ThumbprintDevices 0 | Out-Null
+      env:
+        E2E_FX_ROOT: $(Agent.BuildDirectory)/e2e-fx
+        AZURE_LOCATION: $(AZURE_REGION)
+        AZURE_RESOURCE_GROUP: $(setResourceNames.AZURE_RESOURCE_GROUP)
+        AZURE_IOTHUB_NAME: $(setResourceNames.AZURE_IOTHUB_NAME)
+        AZURE_DPS_NAME: $(setResourceNames.AZURE_DPS_NAME)
+      displayName: Create IoT Hub (local authentication disabled) & DPS
+    - task: AzureCLI@2
+      inputs:
+        azureSubscription: 'iot hub sdk service connection'
         scriptType: 'bash'
         scriptLocation: 'inlineScript'
         inlineScript: |
@@ -211,27 +240,7 @@ stages:
           export DPS_ROOT_CA_CONFIG_PATH=$(testCertificates.DPS_ROOT_CA_CONFIG_PATH)
           export DPS_ROOT_CA_PASSWORD=$(testCertificates.DPS_ROOT_CA_PASSWORD)
 
-          # Create Resource Group
-          az group create -g $AZURE_RESOURCE_GROUP -l $(AZURE_REGION)
-
-          # Create independent resources concurrently, then wait before linking them.
-          time az iot hub create -g $AZURE_RESOURCE_GROUP -n $AZURE_IOTHUB_NAME --dla false --mintls 1.2 --partition-count 4 --sku S1 &
-          iothub_create_pid=$!
-          time az iot dps create -g $AZURE_RESOURCE_GROUP --name $AZURE_DPS_NAME -l $(AZURE_REGION) &
-          dps_create_pid=$!
-
-          create_failed=0
-          wait "$iothub_create_pid" || create_failed=1
-          wait "$dps_create_pid" || create_failed=1
-          if (( create_failed )); then
-              exit 1
-          fi
-
-          export IOTHUB_CONNECTION_STRING=$(az iot hub connection-string show -g $AZURE_RESOURCE_GROUP --hub-name $AZURE_IOTHUB_NAME --pn iothubowner --hostname-type classic --query "connectionString" --output tsv)
-          export EVENTHUB_CONNECTION_STRING=$(az iot hub connection-string show -g $AZURE_RESOURCE_GROUP --hub-name $AZURE_IOTHUB_NAME --eh --query "connectionString" --output tsv)
-
-          time az iot dps linked-hub create -g $AZURE_RESOURCE_GROUP --dps-name $AZURE_DPS_NAME --connection-string "$IOTHUB_CONNECTION_STRING" --hostname-type classic
-
+          export IOTHUB_HOSTNAME=$(az iot hub show --name $AZURE_IOTHUB_NAME -g $AZURE_RESOURCE_GROUP --query properties.hostName --output tsv)
           export DPS_CONNECTION_STRING=$(az iot dps connection-string show -g $AZURE_RESOURCE_GROUP --dps-name $AZURE_DPS_NAME --policy-name provisioningserviceowner --query "connectionString" --output tsv)
           export DPS_ID_SCOPE=$(az iot dps show --name $AZURE_DPS_NAME -g $AZURE_RESOURCE_GROUP --query properties.idScope --output tsv)
           export DPS_HOSTNAME=$(az iot dps show --name $AZURE_DPS_NAME -g $AZURE_RESOURCE_GROUP --query properties.deviceProvisioningHostName --output tsv)
@@ -260,19 +269,17 @@ stages:
           time az iot dps certificate verify --dps-name $AZURE_DPS_NAME --resource-group $AZURE_RESOURCE_GROUP --name $DPS_ROOT_CA_CERT_NAME --path $verification_code_pem_path --etag $etag
 
           # Export variables to other stages/jobs/steps.
-          echo "##vso[task.setvariable variable=IOTHUB_CONNECTION_STRING;isOutput=true;isSecret=true]$IOTHUB_CONNECTION_STRING"
-          echo "##vso[task.setvariable variable=EVENTHUB_CONNECTION_STRING;isOutput=true;isSecret=true]$EVENTHUB_CONNECTION_STRING"
+          echo "##vso[task.setvariable variable=IOTHUB_HOSTNAME;isOutput=true]$IOTHUB_HOSTNAME"
           echo "##vso[task.setvariable variable=DPS_CONNECTION_STRING;isOutput=true;isSecret=true]$DPS_CONNECTION_STRING"
           echo "##vso[task.setvariable variable=DPS_ID_SCOPE;isOutput=true]$DPS_ID_SCOPE"
           echo "##vso[task.setvariable variable=DPS_HOSTNAME;isOutput=true]$DPS_HOSTNAME"
-      displayName: Create IoT Hub & DPS
+      displayName: Configure DPS
       name: createAzureResources
 - stage: build_and_tests
   jobs:
   - job: 'Test'
     variables:
-      IOTHUB_CONNECTION_STRING: $[stageDependencies.setup.create_azure_resources.outputs['createAzureResources.IOTHUB_CONNECTION_STRING']]
-      EVENTHUB_CONNECTION_STRING: $[stageDependencies.setup.create_azure_resources.outputs['createAzureResources.EVENTHUB_CONNECTION_STRING']]
+      IOTHUB_HOSTNAME: $[stageDependencies.setup.create_azure_resources.outputs['createAzureResources.IOTHUB_HOSTNAME']]
       DPS_CONNECTION_STRING: $[stageDependencies.setup.create_azure_resources.outputs['createAzureResources.DPS_CONNECTION_STRING']]
       DPS_ID_SCOPE: $[stageDependencies.setup.create_azure_resources.outputs['createAzureResources.DPS_ID_SCOPE']]
       DPS_HOSTNAME: $[stageDependencies.setup.create_azure_resources.outputs['createAzureResources.DPS_HOSTNAME']]
@@ -316,14 +323,18 @@ stages:
         touch .rnd
       displayName: 'create RANDFILE file (needed to store seed data) separately due to openssl version issues in the pipeline'
 
-    - script: |
-        cd $(Build.SourcesDirectory)/tests/e2e/provisioning_e2e
-        uv run --no-sync pytest --junitxml=junit/dps-e2e-test-results.xml
+    # The tests read the hub as this task's service connection (dev_utils/service_credential.py).
+    - task: AzureCLI@2
       displayName: 'Run Specified E2E Test with env variables'
-
+      inputs:
+        azureSubscription: 'iot hub sdk service connection'
+        scriptType: bash
+        scriptLocation: inlineScript
+        workingDirectory: $(Build.SourcesDirectory)/tests/e2e/provisioning_e2e
+        inlineScript: uv run --no-sync pytest --junitxml=junit/dps-e2e-test-results.xml
       env:
-        IOTHUB_CONNECTION_STRING: $(IOTHUB_CONNECTION_STRING)
-        IOTHUB_EVENTHUB_CONNECTION_STRING: $(EVENTHUB_CONNECTION_STRING)
+        SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+        IOTHUB_E2E_IOTHUB_HOSTNAME: $(IOTHUB_HOSTNAME)
 
         PROVISIONING_DEVICE_ENDPOINT: $(DPS_HOSTNAME)
         PROVISIONING_SERVICE_CONNECTION_STRING: $(DPS_CONNECTION_STRING)

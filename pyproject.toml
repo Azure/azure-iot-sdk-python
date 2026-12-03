@@ -104,7 +104,6 @@ exclude = '''
 /(
         \.git
     | \.venv
-    | tests/e2e/provisioning_e2e/iothubservice20180630
 )/
 '''
 
@@ -118,7 +117,6 @@ filterwarnings = ["ignore::DeprecationWarning"]
 [tool.ruff]
 line-length = 100
 target-version = "py310"
-exclude = ["tests/e2e/provisioning_e2e/iothubservice20180630"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W"]
