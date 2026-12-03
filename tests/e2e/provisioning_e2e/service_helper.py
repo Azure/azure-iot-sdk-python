@@ -46,6 +46,9 @@ class Helper:
         self.registry_manager = IoTHubRegistryManager.from_token_credential(
             iothub_hostname, get_service_credential()
         )
+        # msrest waits 100 seconds for an answer by default, past the tests' own timeouts. A read
+        # that times out sooner is retried by msrest's retry policy.
+        self.registry_manager.protocol.config.connection.timeout = 10
 
     def get_device(self, device_id):
         return run_with_retry(self.registry_manager.get_device, (device_id,), {})
