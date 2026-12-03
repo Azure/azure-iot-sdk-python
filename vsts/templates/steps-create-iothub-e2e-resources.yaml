@@ -1,0 +1,72 @@
+# Creates the IoT Hub for an iothub_e2e run with local authentication disabled, using the AzIotSdkTest
+# module of the e2e_fx repository resource. Device telemetry and twin change events are routed to an
+# Event Hub that also accepts only Microsoft Entra ID; steps-run-iothub-e2e-tests.yaml reads both
+# with the service connection's identity.
+#
+# Step output variables (createAzureResources.<name>): IOTHUB_HOSTNAME,
+# EVENTHUB_FULLY_QUALIFIED_NAMESPACE, EVENTHUB_NAME, EVENTHUB_READABLE_AFTER_UNIX_SECONDS; and
+# setResourceNames.AZURE_RESOURCE_GROUP for the cleanup job.
+
+parameters:
+- name: resourceNamePrefix
+  type: string
+# Creates consumer groups cg1..cgN on the Event Hub. Event Hubs allows five readers per partition per
+# consumer group, so each parallel test job reads its own.
+- name: consumerGroupCount
+  type: number
+
+steps:
+- checkout: e2e_fx
+  path: e2e-fx
+
+- script: |
+    RESOURCE_SUFFIX=$(tr -d '-' < /proc/sys/kernel/random/uuid)
+    AZURE_RESOURCE_GROUP="${{ parameters.resourceNamePrefix }}$RESOURCE_SUFFIX"
+    AZURE_IOTHUB_NAME="${{ parameters.resourceNamePrefix }}$RESOURCE_SUFFIX"
+
+    # Export variables to other stages/jobs/steps.
+    echo "##vso[task.setvariable variable=AZURE_RESOURCE_GROUP;isOutput=true]$AZURE_RESOURCE_GROUP"
+    echo "##vso[task.setvariable variable=AZURE_IOTHUB_NAME;isOutput=true]$AZURE_IOTHUB_NAME"
+  name: setResourceNames
+  displayName: Set Azure Resource Names
+
+- task: AzureCLI@2
+  name: createAzureResources
+  displayName: Create IoT Hub (local authentication disabled)
+  inputs:
+    azureSubscription: 'iot hub sdk service connection'
+    scriptType: pscore
+    scriptLocation: inlineScript
+    inlineScript: |
+      $ErrorActionPreference = 'Stop'
+      Import-Module "$env:E2E_FX_ROOT/scripts/AzIotSdkTest/AzIotSdkTest.psd1"
+
+      $ResourceGroup = $env:AZURE_RESOURCE_GROUP
+      $IotHubName = $env:AZURE_IOTHUB_NAME
+      $ConsumerGroups = @(1..[int]$env:CONSUMER_GROUP_COUNT | ForEach-Object { "cg$_" })
+
+      # Also grants the signed-in principal (this service connection) IoT Hub Data Contributor on the
+      # hub and Azure Event Hubs Data Receiver on the Event Hub.
+      $TestEnvInfo = New-AzIotTestEnvironment -AzureLocation $env:AZURE_LOCATION -ResourceGroup $ResourceGroup -IotHubName $IotHubName `
+        -NoDps -DisableLocalAuth -RouteTelemetryToEventHub -TelemetryEventHubConsumerGroups $ConsumerGroups
+      $TelemetryEventHub = $TestEnvInfo.IotHub.TelemetryEventHub
+
+      # Reported properties tests observe service-side twin patches through this route.
+      az iot hub message-route create --hub-name $IotHubName --resource-group $ResourceGroup --route-name twin-change-events `
+        --endpoint-name $TelemetryEventHub.Name --source-type TwinChangeEvents --enabled true --only-show-errors | Out-Null
+      if ($LASTEXITCODE -ne 0) { throw "Creating the twin-change-events route on $IotHubName failed." }
+
+      $IotHubHostName = az iot hub show --name $IotHubName --resource-group $ResourceGroup --query properties.hostName -o tsv --only-show-errors
+      if ($LASTEXITCODE -ne 0 -or -not $IotHubHostName) { throw "Reading the host name of $IotHubName failed." }
+
+      # Export variables to other stages/jobs/steps.
+      Write-Host "##vso[task.setvariable variable=IOTHUB_HOSTNAME;isOutput=true]$IotHubHostName"
+      Write-Host "##vso[task.setvariable variable=EVENTHUB_FULLY_QUALIFIED_NAMESPACE;isOutput=true]$($TelemetryEventHub.FullyQualifiedNamespace)"
+      Write-Host "##vso[task.setvariable variable=EVENTHUB_NAME;isOutput=true]$($TelemetryEventHub.Name)"
+      Write-Host "##vso[task.setvariable variable=EVENTHUB_READABLE_AFTER_UNIX_SECONDS;isOutput=true]$($TelemetryEventHub.ReadableAfterUnixSeconds)"
+  env:
+    E2E_FX_ROOT: $(Agent.BuildDirectory)/e2e-fx
+    AZURE_LOCATION: $(AZURE_REGION)
+    AZURE_RESOURCE_GROUP: $(setResourceNames.AZURE_RESOURCE_GROUP)
+    AZURE_IOTHUB_NAME: $(setResourceNames.AZURE_IOTHUB_NAME)
+    CONSUMER_GROUP_COUNT: ${{ parameters.consumerGroupCount }}

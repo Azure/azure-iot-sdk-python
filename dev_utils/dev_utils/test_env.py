@@ -3,33 +3,13 @@
 # full license information.
 import os
 
-IOTHUB_CONNECTION_STRING = None
-EVENTHUB_CONNECTION_STRING = None
-IOTHUB_HOSTNAME = None
-IOTHUB_NAME = None
-EVENTHUB_CONSUMER_GROUP = None
-DEVICE_CONNECTION_STRING = None
-
-
-if "IOTHUB_E2E_IOTHUB_CONNECTION_STRING" in os.environ:
-    IOTHUB_CONNECTION_STRING = os.environ["IOTHUB_E2E_IOTHUB_CONNECTION_STRING"]
-    EVENTHUB_CONNECTION_STRING = os.environ["IOTHUB_E2E_EVENTHUB_CONNECTION_STRING"]
-    EVENTHUB_CONSUMER_GROUP = os.getenv("IOTHUB_E2E_EVENTHUB_CONSUMER_GROUP", None)
-else:
-    IOTHUB_CONNECTION_STRING = os.environ["IOTHUB_CONNECTION_STRING"]
-    EVENTHUB_CONNECTION_STRING = os.environ.get("EVENTHUB_CONNECTION_STRING")
-    EVENTHUB_CONSUMER_GROUP = os.getenv("EVENTHUB_CONSUMER_GROUP", None)
-
-DEVICE_CONNECTION_STRING = os.environ.get("IOTHUB_DEVICE_CONNECTION_STRING")
-
-parts = {}
-for key_and_value in IOTHUB_CONNECTION_STRING.split(";"):
-    key, value = key_and_value.split("=", 1)
-    parts[key] = value
-
-IOTHUB_HOSTNAME = parts["HostName"]
+# The hub takes only Microsoft Entra ID for its service APIs (see service_credential.py).
+IOTHUB_HOSTNAME = os.environ["IOTHUB_E2E_IOTHUB_HOSTNAME"]
 IOTHUB_NAME = IOTHUB_HOSTNAME.split(".")[0]
 
+# Device telemetry and twin change events are routed to this Event Hub, read with Microsoft Entra ID.
+EVENTHUB_FULLY_QUALIFIED_NAMESPACE = os.environ["IOTHUB_E2E_EVENTHUB_FULLY_QUALIFIED_NAMESPACE"]
+EVENTHUB_NAME = os.environ["IOTHUB_E2E_EVENTHUB_NAME"]
+EVENTHUB_CONSUMER_GROUP = os.getenv("IOTHUB_E2E_EVENTHUB_CONSUMER_GROUP") or "$default"
 
-if not EVENTHUB_CONSUMER_GROUP:
-    EVENTHUB_CONSUMER_GROUP = "$default"
+DEVICE_CONNECTION_STRING = os.environ.get("IOTHUB_DEVICE_CONNECTION_STRING")

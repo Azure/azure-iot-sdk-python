@@ -19,6 +19,15 @@ variables:
   # See https://aka.ms/codeql3000.
   Codeql.Enabled: false
 
+resources:
+  repositories:
+  # AzIotSdkTest module, which creates the IoT Hub (vsts/templates/steps-create-iothub-e2e-resources.yaml).
+  - repository: e2e_fx
+    type: github
+    name: Azure/iot-sdks-e2e-fx
+    ref: 72c8b9527c9fd7459e4cf8901ad68f7e1e7df3a2
+    endpoint: 'azure-iot-sdk-python-github'
+
 stages:
 - stage: setup
   jobs:
@@ -26,81 +35,18 @@ stages:
     pool:
       vmImage: 'ubuntu-24.04'
     steps:
-    - checkout: none
-    - script: |
-        RESOURCE_SUFFIX=$(tr -d '-' < /proc/sys/kernel/random/uuid)
-        AZURE_RESOURCE_GROUP="aziotsdkpythone2e$RESOURCE_SUFFIX"
-        AZURE_IOTHUB_NAME="aziotsdkpythone2e$RESOURCE_SUFFIX"
-
-        # Export variables to other stages/jobs/steps.
-        echo "##vso[task.setvariable variable=AZURE_RESOURCE_GROUP;isOutput=true]$AZURE_RESOURCE_GROUP"
-        echo "##vso[task.setvariable variable=AZURE_IOTHUB_NAME;isOutput=true]$AZURE_IOTHUB_NAME"
-      name: setResourceNames
-      displayName: Set Azure Resource Names
-    - task: AzureCLI@2
-      inputs:
-        azureSubscription: 'iot hub sdk service connection'
-        scriptType: 'bash'
-        scriptLocation: 'inlineScript'
-        inlineScript: |
-          set -e
-
-          export AZURE_RESOURCE_GROUP=$(setResourceNames.AZURE_RESOURCE_GROUP)
-          export AZURE_IOTHUB_NAME=$(setResourceNames.AZURE_IOTHUB_NAME)
-
-          az group create -g $AZURE_RESOURCE_GROUP -l $(AZURE_REGION)
-
-          time az iot hub create -g $AZURE_RESOURCE_GROUP -n $AZURE_IOTHUB_NAME --dla false --mintls 1.2 --partition-count 4 --sku S1
-
-          export IOTHUB_CONNECTION_STRING=$(az iot hub connection-string show -g $AZURE_RESOURCE_GROUP --hub-name $AZURE_IOTHUB_NAME --pn iothubowner --hostname-type classic --query "connectionString" --output tsv)
-          export EVENTHUB_CONNECTION_STRING=$(az iot hub connection-string show -g $AZURE_RESOURCE_GROUP --hub-name $AZURE_IOTHUB_NAME --eh --query "connectionString" --output tsv)
-
-          # Limit Azure API concurrency while creating independent groups faster.
-          wait_for_consumer_groups() {
-              local failed=0
-              for pid in "$@"; do
-                  wait "$pid" || failed=1
-              done
-              return "$failed"
-          }
-
-          consumer_group_pids=()
-          for i in $(seq 1 5); do
-              cg_name="cg$i"
-              az iot hub consumer-group create -g "$AZURE_RESOURCE_GROUP" --hub-name "$AZURE_IOTHUB_NAME" --name "$cg_name" &
-              consumer_group_pids+=("$!")
-              if (( ${#consumer_group_pids[@]} == 4 )); then
-                  wait_for_consumer_groups "${consumer_group_pids[@]}"
-                  consumer_group_pids=()
-              fi
-          done
-          wait_for_consumer_groups "${consumer_group_pids[@]}"
-
-          # Route twin change events to the built-in Event Hubs-compatible endpoint
-          # so reported-properties E2E tests can observe service-side patch arrivals.
-          az iot hub route create \
-            -g "$AZURE_RESOURCE_GROUP" \
-            --hub-name "$AZURE_IOTHUB_NAME" \
-            --route-name "twin-change-events" \
-            --endpoint-name "events" \
-            --source-type "twinchangeevents"
-
-          az iot hub route show \
-            -g "$AZURE_RESOURCE_GROUP" \
-            --hub-name "$AZURE_IOTHUB_NAME" \
-            --route-name "twin-change-events"
-
-          # Export variables to other stages/jobs/steps.
-          echo "##vso[task.setvariable variable=IOTHUB_CONNECTION_STRING;isOutput=true;isSecret=true]$IOTHUB_CONNECTION_STRING"
-          echo "##vso[task.setvariable variable=EVENTHUB_CONNECTION_STRING;isOutput=true;isSecret=true]$EVENTHUB_CONNECTION_STRING"
-      displayName: Create IoT Hub & DPS
-      name: createAzureResources
+    - template: templates/steps-create-iothub-e2e-resources.yaml
+      parameters:
+        resourceNamePrefix: aziotsdkpythone2e
+        consumerGroupCount: 5
 - stage: build_and_tests
   jobs:
   - job: 'Test_Windows'
     variables:
-      IOTHUB_CONNECTION_STRING: $[stageDependencies.setup.create_iot_hub_and_dps.outputs['createAzureResources.IOTHUB_CONNECTION_STRING']]
-      EVENTHUB_CONNECTION_STRING: $[stageDependencies.setup.create_iot_hub_and_dps.outputs['createAzureResources.EVENTHUB_CONNECTION_STRING']]
+      IOTHUB_HOSTNAME: $[stageDependencies.setup.create_iot_hub_and_dps.outputs['createAzureResources.IOTHUB_HOSTNAME']]
+      EVENTHUB_FULLY_QUALIFIED_NAMESPACE: $[stageDependencies.setup.create_iot_hub_and_dps.outputs['createAzureResources.EVENTHUB_FULLY_QUALIFIED_NAMESPACE']]
+      EVENTHUB_NAME: $[stageDependencies.setup.create_iot_hub_and_dps.outputs['createAzureResources.EVENTHUB_NAME']]
+      EVENTHUB_READABLE_AFTER_UNIX_SECONDS: $[stageDependencies.setup.create_iot_hub_and_dps.outputs['createAzureResources.EVENTHUB_READABLE_AFTER_UNIX_SECONDS']]
     pool:
       vmImage: 'windows-latest'
 
@@ -137,15 +83,10 @@ stages:
         env:
           UV_CACHE_DIR: $(Pipeline.Workspace)/.uv-cache
 
-      - script: |
-          cd $(Build.SourcesDirectory)/tests/e2e/iothub_e2e
-          uv run --no-sync pytest --transport=$(transport) --junitxml=junit/TEST-python-e2e.xml -o junit_suite_name="$(Agent.JobName)"
-        displayName: 'E2E Device Client MQTT Connection String'
-        env:
-          IOTHUB_E2E_IOTHUB_CONNECTION_STRING: $(IOTHUB_CONNECTION_STRING)
-          IOTHUB_E2E_EVENTHUB_CONNECTION_STRING: $(EVENTHUB_CONNECTION_STRING)
-          IOTHUB_E2E_EVENTHUB_CONSUMER_GROUP: $(consumer_group)
-          PYTHONUNBUFFERED: True
+      - template: templates/steps-run-iothub-e2e-tests.yaml
+        parameters:
+          transport: $(transport)
+          consumerGroup: $(consumer_group)
 
       - task: PublishTestResults@2
         displayName: 'Publish Test Results'
@@ -153,8 +94,10 @@ stages:
 
   - job: 'Test_Linux'
     variables:
-      IOTHUB_CONNECTION_STRING: $[stageDependencies.setup.create_iot_hub_and_dps.outputs['createAzureResources.IOTHUB_CONNECTION_STRING']]
-      EVENTHUB_CONNECTION_STRING: $[stageDependencies.setup.create_iot_hub_and_dps.outputs['createAzureResources.EVENTHUB_CONNECTION_STRING']]
+      IOTHUB_HOSTNAME: $[stageDependencies.setup.create_iot_hub_and_dps.outputs['createAzureResources.IOTHUB_HOSTNAME']]
+      EVENTHUB_FULLY_QUALIFIED_NAMESPACE: $[stageDependencies.setup.create_iot_hub_and_dps.outputs['createAzureResources.EVENTHUB_FULLY_QUALIFIED_NAMESPACE']]
+      EVENTHUB_NAME: $[stageDependencies.setup.create_iot_hub_and_dps.outputs['createAzureResources.EVENTHUB_NAME']]
+      EVENTHUB_READABLE_AFTER_UNIX_SECONDS: $[stageDependencies.setup.create_iot_hub_and_dps.outputs['createAzureResources.EVENTHUB_READABLE_AFTER_UNIX_SECONDS']]
     pool:
       vmImage: 'ubuntu-22.04'
 
@@ -192,15 +135,10 @@ stages:
         env:
           UV_CACHE_DIR: $(Pipeline.Workspace)/.uv-cache
 
-      - script: |
-          cd $(Build.SourcesDirectory)/tests/e2e/iothub_e2e
-          uv run --no-sync pytest --transport=$(transport) --junitxml=junit/TEST-python-e2e.xml -o junit_suite_name="$(Agent.JobName)"
-        displayName: 'E2E Device Client MQTT Connection String'
-        env:
-          IOTHUB_E2E_IOTHUB_CONNECTION_STRING: $(IOTHUB_CONNECTION_STRING)
-          IOTHUB_E2E_EVENTHUB_CONNECTION_STRING: $(EVENTHUB_CONNECTION_STRING)
-          IOTHUB_E2E_EVENTHUB_CONSUMER_GROUP: $(consumer_group)
-          PYTHONUNBUFFERED: True
+      - template: templates/steps-run-iothub-e2e-tests.yaml
+        parameters:
+          transport: $(transport)
+          consumerGroup: $(consumer_group)
 
       - task: PublishTestResults@2
         displayName: 'Publish Test Results'

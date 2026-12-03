@@ -1,0 +1,44 @@
+# Runs tests/e2e/iothub_e2e against the hub from steps-create-iothub-e2e-resources.yaml, whose outputs
+# the job maps to the IOTHUB_HOSTNAME, EVENTHUB_FULLY_QUALIFIED_NAMESPACE, EVENTHUB_NAME and
+# EVENTHUB_READABLE_AFTER_UNIX_SECONDS variables. The tests authenticate to the hub and Event Hub as
+# this task's service connection (dev_utils/service_credential.py), which keeps issuing tokens for the
+# whole run.
+
+parameters:
+- name: transport
+  type: string
+- name: consumerGroup
+  type: string
+- name: pytestArguments
+  type: string
+  default: ''
+
+steps:
+- task: AzureCLI@2
+  displayName: 'E2E Device Client'
+  inputs:
+    azureSubscription: 'iot hub sdk service connection'
+    scriptType: pscore
+    scriptLocation: inlineScript
+    workingDirectory: $(Build.SourcesDirectory)/tests/e2e/iothub_e2e
+    inlineScript: |
+      $ErrorActionPreference = 'Stop'
+
+      # Role assignments take minutes to apply; reading the Event Hub earlier fails as unauthorized.
+      $WaitSeconds = [long]$env:EVENTHUB_READABLE_AFTER_UNIX_SECONDS - [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+      if ($WaitSeconds -gt 0) {
+        Write-Host "Waiting $WaitSeconds seconds for the Event Hub role assignments to apply."
+        Start-Sleep -Seconds $WaitSeconds
+      }
+
+      Write-Host "Using consumer group: $env:IOTHUB_E2E_EVENTHUB_CONSUMER_GROUP"
+      uv run --no-sync pytest --transport=${{ parameters.transport }} --junitxml=junit/TEST-python-e2e.xml -o "junit_suite_name=$(Agent.JobName)" ${{ parameters.pytestArguments }}
+      exit $LASTEXITCODE
+  env:
+    SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+    IOTHUB_E2E_IOTHUB_HOSTNAME: $(IOTHUB_HOSTNAME)
+    IOTHUB_E2E_EVENTHUB_FULLY_QUALIFIED_NAMESPACE: $(EVENTHUB_FULLY_QUALIFIED_NAMESPACE)
+    IOTHUB_E2E_EVENTHUB_NAME: $(EVENTHUB_NAME)
+    IOTHUB_E2E_EVENTHUB_CONSUMER_GROUP: ${{ parameters.consumerGroup }}
+    EVENTHUB_READABLE_AFTER_UNIX_SECONDS: $(EVENTHUB_READABLE_AFTER_UNIX_SECONDS)
+    PYTHONUNBUFFERED: True
