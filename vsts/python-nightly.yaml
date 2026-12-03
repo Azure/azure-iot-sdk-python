@@ -8,7 +8,7 @@ resources:
   - repository: e2e_fx
     type: github
     name: Azure/iot-sdks-e2e-fx
-    ref: 72c8b9527c9fd7459e4cf8901ad68f7e1e7df3a2
+    ref: refs/tags/v1.11.0
     endpoint: 'azure-iot-sdk-python-github'
 
 stages:
