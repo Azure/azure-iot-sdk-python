@@ -11,7 +11,8 @@ pr:
 
 variables:
   Horton.FrameworkRoot: $(Agent.BuildDirectory)/e2e-fx
-  Horton.FrameworkRef: master
+  # Keep in sync with the e2e_fx ref below: jobs that check out no Horton sources clone it at this ref.
+  Horton.FrameworkRef: c8c4e99e8dd99b8fe47896f833f49d1fee7747a8 # AzIotSdkTest 1.11.1
   Horton.Language: pythonv2
   Horton.Repo: $(Build.Repository.Uri)
   Horton.Commit: $(Build.SourceBranch)
@@ -27,7 +28,7 @@ resources:
   - repository: e2e_fx
     type: github
     name: Azure/iot-sdks-e2e-fx
-    ref: refs/heads/master
+    ref: c8c4e99e8dd99b8fe47896f833f49d1fee7747a8 # AzIotSdkTest 1.11.1
     endpoint: 'azure-iot-sdk-python-github'
 
 stages:
@@ -38,6 +39,10 @@ stages:
       vmImage: 'windows-latest'
     steps:
     - template: vsts/templates/steps-create-azure-resources.yaml@e2e_fx
+      parameters:
+        # The hub takes only Microsoft Entra ID for its service APIs; telemetry is read from an
+        # Event Hub it is routed to.
+        disable_local_auth: true
 
 - stage: build_and_test
   dependsOn: setup
