@@ -3,6 +3,7 @@
 # license information.
 import pytest
 from dev_utils import test_env, ServiceHelperSync
+from dev_utils.service_credential import get_service_credential
 import logging
 import datetime
 import const
@@ -56,9 +57,11 @@ def client(brand_new_client):
 @pytest.fixture(scope="session")
 def service_helper():
     service_helper = ServiceHelperSync(
-        iothub_connection_string=test_env.IOTHUB_CONNECTION_STRING,
-        eventhub_connection_string=test_env.EVENTHUB_CONNECTION_STRING,
+        iothub_hostname=test_env.IOTHUB_HOSTNAME,
+        eventhub_fully_qualified_namespace=test_env.EVENTHUB_FULLY_QUALIFIED_NAMESPACE,
+        eventhub_name=test_env.EVENTHUB_NAME,
         eventhub_consumer_group=test_env.EVENTHUB_CONSUMER_GROUP,
+        credential=get_service_credential(),
     )
     try:
         service_helper.wait_until_ready(timeout=const.E2E_TIMEOUT)

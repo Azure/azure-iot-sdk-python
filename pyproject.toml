@@ -54,6 +54,7 @@ test = [
 ]
 e2e = [
     "azure-eventhub", # Only needed for iothub e2e
+    "azure-identity>=1.17.0", # Microsoft Entra ID for the iothub e2e service side (AzurePipelinesCredential)
     # Use a GitHub dependency to get the beta version of azure-iot-hub
     "azure-iot-hub @ git+https://github.com/Azure/azure-iot-hub-python.git@52d1ee2b5b987ae24dd3f9891ca55177c19aeb3c", # Only needed for iothub e2e
     "azure-iothub-provisioningserviceclient>=1.2.0", # Only needed for provisioning e2e
@@ -103,7 +104,6 @@ exclude = '''
 /(
         \.git
     | \.venv
-    | tests/e2e/provisioning_e2e/iothubservice20180630
 )/
 '''
 
@@ -117,7 +117,6 @@ filterwarnings = ["ignore::DeprecationWarning"]
 [tool.ruff]
 line-length = 100
 target-version = "py310"
-exclude = ["tests/e2e/provisioning_e2e/iothubservice20180630"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W"]

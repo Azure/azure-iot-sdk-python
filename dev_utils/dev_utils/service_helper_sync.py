@@ -75,11 +75,15 @@ class EventhubEvent(object):
 class ServiceHelperSync(object):
     def __init__(
         self,
-        iothub_connection_string,
-        eventhub_connection_string,
+        iothub_hostname,
+        eventhub_fully_qualified_namespace,
+        eventhub_name,
         eventhub_consumer_group,
+        credential,
     ):
-        self._registry_manager = IoTHubRegistryManager(iothub_connection_string)
+        self._registry_manager = IoTHubRegistryManager.from_token_credential(
+            iothub_hostname, credential
+        )
 
         logger.info(
             "Creating EventHubConsumerClient with consumer_group = {}".format(
@@ -87,8 +91,11 @@ class ServiceHelperSync(object):
             )
         )
 
-        self._eventhub_consumer_client = EventHubConsumerClient.from_connection_string(
-            eventhub_connection_string, consumer_group=eventhub_consumer_group
+        self._eventhub_consumer_client = EventHubConsumerClient(
+            fully_qualified_namespace=eventhub_fully_qualified_namespace,
+            eventhub_name=eventhub_name,
+            consumer_group=eventhub_consumer_group,
+            credential=credential,
         )
         self.device_id = None
         self.module_id = None

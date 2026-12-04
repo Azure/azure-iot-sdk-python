@@ -3,6 +3,7 @@
 # license information.
 import uuid
 from dev_utils import test_env
+from dev_utils.service_credential import get_service_credential
 import time
 from azure.iot.hub import IoTHubRegistryManager
 from base64 import b64encode, b64decode
@@ -22,6 +23,12 @@ def generate_sas_token(uri, key, policy_name, expiry):
         rawtoken["skn"] = policy_name
 
     return "SharedAccessSignature " + parse.urlencode(rawtoken)
+
+
+def create_registry_manager():
+    return IoTHubRegistryManager.from_token_credential(
+        test_env.IOTHUB_HOSTNAME, get_service_credential()
+    )
 
 
 class IdentityDescription(object):
@@ -53,9 +60,7 @@ def create_device_with_symmetric_key():
     desc.authentication_description = "shared private key"
     desc.device_id = "00e2etest-delete-me-python-key-" + str(uuid.uuid4())
 
-    registry_manager = IoTHubRegistryManager.from_connection_string(
-        test_env.IOTHUB_CONNECTION_STRING
-    )
+    registry_manager = create_registry_manager()
     dev = registry_manager.create_device_with_sas(desc.device_id, None, None, "enabled")
 
     desc.primary_key = dev.authentication.symmetric_key.primary_key
@@ -75,9 +80,7 @@ def create_device_with_sas():
     desc.authentication_description = "application supplied SAS"
     desc.device_id = "00e2etest-delete-me-python-sas-" + str(uuid.uuid4())
 
-    registry_manager = IoTHubRegistryManager.from_connection_string(
-        test_env.IOTHUB_CONNECTION_STRING
-    )
+    registry_manager = create_registry_manager()
     dev = registry_manager.create_device_with_sas(desc.device_id, None, None, "enabled")
 
     desc.primary_key = dev.authentication.symmetric_key.primary_key
@@ -99,7 +102,5 @@ def create_device_with_x509_ca_signed_cert():
 
 
 def delete_device(device_id):
-    registry_manager = IoTHubRegistryManager.from_connection_string(
-        test_env.IOTHUB_CONNECTION_STRING
-    )
+    registry_manager = create_registry_manager()
     registry_manager.delete_device(device_id)

@@ -11,15 +11,21 @@ import concurrent.futures
 class ServiceHelper:
     def __init__(
         self,
-        iothub_connection_string,
-        eventhub_connection_string,
+        iothub_hostname,
+        eventhub_fully_qualified_namespace,
+        eventhub_name,
         eventhub_consumer_group,
+        credential,
         executor=None,
     ):
         self._owns_executor = executor is None
         self._executor = executor or concurrent.futures.ThreadPoolExecutor()
         self._inner_object = ServiceHelperSync(
-            iothub_connection_string, eventhub_connection_string, eventhub_consumer_group
+            iothub_hostname,
+            eventhub_fully_qualified_namespace,
+            eventhub_name,
+            eventhub_consumer_group,
+            credential,
         )
 
     async def _run_in_executor(self, func, *args):
