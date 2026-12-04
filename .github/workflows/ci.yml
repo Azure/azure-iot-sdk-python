@@ -32,7 +32,7 @@ jobs:
           python-version: 3.x
       - name: Set up uv
         # v10.0.1
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
         with:
           enable-cache: true
           cache-suffix: lint-upgrade
@@ -66,7 +66,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Set up uv
         # v10.0.1
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
         with:
           enable-cache: true
           cache-suffix: test-${{ matrix.python-version }}-upgrade
