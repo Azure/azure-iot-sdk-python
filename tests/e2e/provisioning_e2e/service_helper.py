@@ -73,7 +73,10 @@ def run_with_retry(fun, args, kwargs):
 class Helper:
     def __init__(self, service_connection_string):
         self.cn = connection_string_to_sas_token(service_connection_string)
-        self.service = IotHubGatewayServiceAPIs20180630("https://" + self.cn["host"]).service
+        client = IotHubGatewayServiceAPIs20180630("https://" + self.cn["host"])
+        # Fail a hung request fast enough for msrest to retry it within the 60 s pytest timeout.
+        client.config.connection.timeout = 10
+        self.service = client.service
 
     def headers(self):
         return {
