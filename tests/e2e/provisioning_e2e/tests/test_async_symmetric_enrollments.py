@@ -4,9 +4,9 @@
 # license information.
 # --------------------------------------------------------------------------
 
-from provisioning_e2e.service_helper import Helper
+from provisioning_e2e.service_helper import Helper, EntraProvisioningServiceClient
 from azure.iot.device.aio import ProvisioningDeviceClient
-from provisioningserviceclient import ProvisioningServiceClient, IndividualEnrollment
+from provisioningserviceclient import IndividualEnrollment
 from provisioningserviceclient.protocol.models import AttestationMechanism, ReprovisionPolicy
 import pytest
 import logging
@@ -19,11 +19,7 @@ logging.basicConfig(level=logging.DEBUG)
 
 PROVISIONING_HOST = os.getenv("PROVISIONING_DEVICE_ENDPOINT")
 ID_SCOPE = os.getenv("PROVISIONING_DEVICE_IDSCOPE")
-conn_str = os.getenv("PROVISIONING_SERVICE_CONNECTION_STRING")
-service_client = ProvisioningServiceClient.create_from_connection_string(
-    os.getenv("PROVISIONING_SERVICE_CONNECTION_STRING")
-)
-service_client = ProvisioningServiceClient.create_from_connection_string(conn_str)
+service_client = EntraProvisioningServiceClient(os.environ["PROVISIONING_SERVICE_HOSTNAME"])
 linked_iot_hub = os.environ["IOTHUB_E2E_IOTHUB_HOSTNAME"]
 device_registry_helper = Helper(linked_iot_hub)
 
