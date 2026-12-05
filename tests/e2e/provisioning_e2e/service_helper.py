@@ -5,7 +5,12 @@
 # --------------------------------------------------------------------------
 
 from azure.iot.hub import IoTHubRegistryManager
+from azure.iot.hub.auth import AzureIdentityCredentialAdapter
 from msrest.exceptions import HttpOperationError
+from provisioningserviceclient import ProvisioningServiceClient
+from provisioningserviceclient.protocol import (
+    ProvisioningServiceClient as GeneratedProvisioningServiceClient,
+)
 from dev_utils.service_credential import get_service_credential
 import time
 import random
@@ -13,6 +18,11 @@ import random
 max_failure_count = 5
 
 initial_backoff = 10
+
+DPS_SERVICE_TOKEN_SCOPE = "https://azure-devices-provisioning.net/.default"
+# provisioningserviceclient sends 2018-09-01-preview by default. This is the version the Azure CLI
+# uses for the DPS service API with Microsoft Entra ID ('az iot dps ... --auth-type login').
+DPS_SERVICE_API_VERSION = "2026-11-01"
 
 
 def run_with_retry(fun, args, kwargs):
@@ -37,6 +47,21 @@ def run_with_retry(fun, args, kwargs):
                 backoff = backoff * 2
             else:
                 raise e
+
+
+class EntraProvisioningServiceClient(ProvisioningServiceClient):
+    """ProvisioningServiceClient that authenticates to the DPS service API with Microsoft Entra ID
+    instead of a DPS shared access key."""
+
+    def __init__(self, host_name):
+        self.host_name = host_name
+        self._runtime_client = GeneratedProvisioningServiceClient(
+            AzureIdentityCredentialAdapter(get_service_credential(), DPS_SERVICE_TOKEN_SCOPE),
+            "https://" + host_name,
+        )
+        self._runtime_client.api_version = DPS_SERVICE_API_VERSION
+        # Same reason as in Helper: fail a hung request before the tests' own timeout.
+        self._runtime_client.config.connection.timeout = 10
 
 
 class Helper:

@@ -5,14 +5,10 @@
 # --------------------------------------------------------------------------
 
 
-from provisioning_e2e.service_helper import Helper
+from provisioning_e2e.service_helper import Helper, EntraProvisioningServiceClient
 from azure.iot.device.aio import ProvisioningDeviceClient
 from azure.iot.device.common import X509
-from provisioningserviceclient import (
-    ProvisioningServiceClient,
-    IndividualEnrollment,
-    EnrollmentGroup,
-)
+from provisioningserviceclient import IndividualEnrollment, EnrollmentGroup
 from provisioningserviceclient.protocol.models import AttestationMechanism, ReprovisionPolicy
 import pytest
 import logging
@@ -36,9 +32,7 @@ intermediate_password = "revelio"
 device_common_name = "e2edpslocomotor" + str(uuid.uuid4())
 device_password = "mortis"
 
-service_client = ProvisioningServiceClient.create_from_connection_string(
-    os.getenv("PROVISIONING_SERVICE_CONNECTION_STRING")
-)
+service_client = EntraProvisioningServiceClient(os.environ["PROVISIONING_SERVICE_HOSTNAME"])
 linked_iot_hub = os.environ["IOTHUB_E2E_IOTHUB_HOSTNAME"]
 device_registry_helper = Helper(linked_iot_hub)
 
