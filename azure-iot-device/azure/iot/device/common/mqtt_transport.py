@@ -421,6 +421,8 @@ class MQTTTransport(object):
             except Exception:
                 logger.warning("Unexpected error calling on_mqtt_connection_dropped_handler")
                 logger.warning(traceback.format_exc())
+            finally:
+                this._op_manager.complete_non_resumable_operations_as_cancelled()
 
         def on_subscribe(client, userdata, mid, reason_codes, properties):
             logger.info(
@@ -526,6 +528,7 @@ class MQTTTransport(object):
         finally:
             self._mqtt_client.on_disconnect = on_disconnect
             self._connection_lifecycle.finish_failed_connect()
+            self._op_manager.complete_non_resumable_operations_as_cancelled()
 
     def _cleanup_failed_connect_best_effort(self):
         """Try to clean up after connect() fails, but do not raise cleanup errors.
@@ -722,13 +725,12 @@ class MQTTTransport(object):
             raise
 
     @serialize_connection_lifecycle
-    def disconnect(self, clear_inflight=False):
+    def disconnect(self):
         """
         Disconnect from the MQTT Server and wait for the network loop to stop.
 
-        If clear_inflight is True, complete all tracked operations as cancelled. Otherwise,
-        preserve resumable QoS 1 and QoS 2 publishes and complete non-resumable operations as
-        cancelled.
+        This preserves the MQTT session and tracking for resumable QoS 1 and QoS 2 publishes.
+        Operations Paho cannot resume are automatically completed as cancelled.
 
         :raises: ProtocolClientError if there is some client error.
         :raises: ConnectionDroppedError in unexpected cases.
@@ -744,7 +746,10 @@ class MQTTTransport(object):
             raise exceptions.ProtocolClientError("Unexpected Paho failure during disconnect") from e
         finally:
             # Always stop and join the network thread, even if disconnect() fails.
-            self._mqtt_client.loop_stop()
+            try:
+                self._mqtt_client.loop_stop()
+            finally:
+                self._op_manager.complete_non_resumable_operations_as_cancelled()
 
         logger.debug("Paho client.disconnect() returned MQTTErrorCode={}".format(paho_error_code))
         if paho_error_code:
@@ -757,11 +762,6 @@ class MQTTTransport(object):
                 logger.debug(
                     "Paho client.disconnect() returned MQTT_ERR_NO_CONN; network connection is already closed"
                 )
-                # Still clear inflight operations since we're effectively disconnected
-                if clear_inflight:
-                    self._op_manager.complete_all_tracked_operations_as_cancelled()
-                else:
-                    self._op_manager.complete_non_resumable_operations_as_cancelled()
                 if self._connection_lifecycle:
                     self._connection_lifecycle.finish_disconnect()
             else:
@@ -769,16 +769,16 @@ class MQTTTransport(object):
                 err = _create_error_from_paho_error_code(paho_error_code)
                 raise err
         else:
-            # Clear pending ops if instructed, but only if the disconnect was successful.
-            # Technically the disconnect could still fail upon response, however that would then
-            # stop the network loop via the on_disconnect handler, thus it is safe to clear
-            # ops here and now.
-            if clear_inflight:
-                self._op_manager.complete_all_tracked_operations_as_cancelled()
-            else:
-                self._op_manager.complete_non_resumable_operations_as_cancelled()
             if self._connection_lifecycle:
                 self._connection_lifecycle.finish_disconnect()
+
+    def abort_pending_operations(self):
+        """Complete tracked SDK operations as cancelled without changing the MQTT session.
+
+        This abandons local completion tracking, not delivery. Paho retains accepted QoS 1 and
+        QoS 2 messages, which may still take effect or complete after a later connection.
+        """
+        self._op_manager.complete_all_tracked_operations_as_cancelled()
 
     @coordinate_operation
     def subscribe(self, topic, qos=1, callback=None):
@@ -936,7 +936,8 @@ class OperationManager(object):
 
         self._lock = threading.Lock()
         self._cancelled_mid_completion_deferral_count = 0
-        self._deferred_cancellation_callbacks = threading.local()
+        self._thread_state = threading.local()
+        self._connection_generation = 0
 
     @contextlib.contextmanager
     def operation_context(self):
@@ -945,13 +946,31 @@ class OperationManager(object):
         Use around a transport method that makes one Paho PUBLISH, SUBSCRIBE, or UNSUBSCRIBE call
         and registers its completion tracking before returning. This context handles callbacks
         that arrive before Paho returns the operation's MID, including ambiguity caused by reuse
-        of a cancelled MID. Callers do not need to coordinate those timing details themselves.
+        of a cancelled MID and connection closure before registration. Callers do not need to
+        coordinate those timing details themselves.
+
+        This context covers submission through registration, not the operation's entire lifetime.
+        It captures the submitting thread's starting connection generation and records that a
+        submission is in progress. It does not hold _lock while the Paho call runs.
+
+        complete_operation() may run on another thread before registration or after context exit.
+        It does change shared tracking state, including caching early completions, but those
+        updates are protected by _lock. For cancelled MIDs, it reads the shared active-context
+        count to decide whether a submission might claim the completion. It needs no context of
+        its own: opening one solely for completion would incorrectly count the callback as
+        another submission, rather than protect those state updates.
         """
+        previous_generation = getattr(self._thread_state, "operation_generation", None)
         with self._lock:
             self._cancelled_mid_completion_deferral_count += 1
+            self._thread_state.operation_generation = self._connection_generation
         try:
             yield
         finally:
+            if previous_generation is None:
+                del self._thread_state.operation_generation
+            else:
+                self._thread_state.operation_generation = previous_generation
             with self._lock:
                 self._cancelled_mid_completion_deferral_count -= 1
                 if self._cancelled_mid_completion_deferral_count == 0:
@@ -970,13 +989,18 @@ class OperationManager(object):
         Use around a serialized connect, disconnect, or shutdown call. Operation tracking changes
         take effect immediately, but callbacks caused by cancellation are held until context exit
         so they cannot re-enter a partially completed connection lifecycle transition.
+
+        :raises RuntimeError: If this thread already has an active connection context.
         """
+        if hasattr(self._thread_state, "deferred_cancellations"):
+            raise RuntimeError("connection_context() cannot be nested on the same thread")
+
         pending_operations = []
-        self._deferred_cancellation_callbacks.pending_operations = pending_operations
+        self._thread_state.deferred_cancellations = pending_operations
         try:
             yield
         finally:
-            del self._deferred_cancellation_callbacks.pending_operations
+            del self._thread_state.deferred_cancellations
             self._invoke_cancellation_callbacks(pending_operations)
 
     def register_operation(self, mid, callback, operation_type):
@@ -984,9 +1008,15 @@ class OperationManager(object):
 
         If a completion has already been recorded for the MID, the callback will be invoked.
         Otherwise, the callback will be invoked when the completion is received.
+
+        :raises RuntimeError: If this thread has no active operation context for this manager.
         """
+        if not hasattr(self._thread_state, "operation_generation"):
+            raise RuntimeError("register_operation() requires an active operation_context()")
+
         invoke_callback = False
         completion_error = None
+        cancelled_operations = []
 
         with self._lock:
             # If Paho reuses a cancelled MID without completing its previous operation, its next
@@ -1003,6 +1033,13 @@ class OperationManager(object):
                 # Since a completion was already recorded, indicate callback should be invoked.
                 invoke_callback = True
 
+            elif (
+                operation_type not in (OperationType.PUBLISH_QOS_1, OperationType.PUBLISH_QOS_2)
+                and self._thread_state.operation_generation != self._connection_generation
+            ):
+                self._cancelled_operation_mids.add(mid)
+                cancelled_operations.append((mid, PendingOperation(operation_type, callback)))
+
             else:
                 self._pending_operations[mid] = PendingOperation(
                     operation_type=operation_type, callback=callback
@@ -1010,7 +1047,9 @@ class OperationManager(object):
                 logger.debug("Waiting for response on Paho MID {}".format(mid))
 
         # Invoke the callback only after releasing the lock.
-        if invoke_callback:
+        if cancelled_operations:
+            self._defer_or_invoke_cancellation_callbacks(cancelled_operations)
+        elif invoke_callback:
             logger.debug(
                 "Completion for previously unknown Paho MID {} matched registered operation; invoking callback".format(
                     mid
@@ -1092,6 +1131,7 @@ class OperationManager(object):
         """
         logger.debug("Completing non-resumable tracked operations as cancelled")
         with self._lock:
+            self._connection_generation += 1
             pending_ops = [
                 (mid, pending_operation)
                 for mid, pending_operation in self._pending_operations.items()
@@ -1124,9 +1164,7 @@ class OperationManager(object):
         self._defer_or_invoke_cancellation_callbacks(pending_ops)
 
     def _defer_or_invoke_cancellation_callbacks(self, pending_operations):
-        deferred_operations = getattr(
-            self._deferred_cancellation_callbacks, "pending_operations", None
-        )
+        deferred_operations = getattr(self._thread_state, "deferred_cancellations", None)
         if deferred_operations is not None:
             deferred_operations.extend(pending_operations)
         else:
@@ -1154,10 +1192,6 @@ class OperationManager(object):
                     )
                 )
 
-
-# TODO: Clarify hard-disconnect semantics because cancelling an SDK publish operation does not
-# prevent Paho from delivering a retained QoS 1 or QoS 2 message after a later connection.
-# Re-evaluate the inclusion of "hard" disconnect.
 
 # NOTE: Connection lifecycle calls are deliberately serialized here and by ConnectionStateStage.
 # CONNECTION_TIMEOUT bounds the wait for CONNACK, allowing queued lifecycle operations such as

@@ -397,9 +397,7 @@ class TestMQTTTransportStageRunOpCalledWithReauthorizeConnectionOperation(
     def op(self, mocker):
         return pipeline_ops_base.ReauthorizeConnectionOperation(callback=mocker.MagicMock())
 
-    @pytest.mark.it(
-        "Spawns a new DisconnectOperation (configured as a soft disconnect) and runs it on the stage"
-    )
+    @pytest.mark.it("Spawns a soft DisconnectOperation and runs it on the stage")
     def test_disconnect(self, mocker, stage, op):
         original_run_op = stage.run_op
         mock_run_op = mocker.MagicMock()
@@ -496,9 +494,11 @@ class TestMQTTTransportStageRunOpCalledWithReauthorizeConnectionOperation(
 class TestMQTTTransportStageRunOpCalledWithDisconnectOperation(
     MQTTTransportStageTestConfigComplex, StageRunOpTestBase
 ):
-    @pytest.fixture
-    def op(self, mocker):
-        return pipeline_ops_base.DisconnectOperation(callback=mocker.MagicMock())
+    @pytest.fixture(params=[True, False], ids=["Hard disconnect", "Soft disconnect"])
+    def op(self, mocker, request):
+        op = pipeline_ops_base.DisconnectOperation(callback=mocker.MagicMock())
+        op.hard = request.param
+        return op
 
     @pytest.mark.it("Completes the operation when MQTTTransport.disconnect() returns")
     def test_completes_operation(self, stage, op, fake_pipeline_thread_queue):
@@ -558,24 +558,66 @@ class TestMQTTTransportStageRunOpCalledWithDisconnectOperation(
         ]
         assert len(disconnected_events) == 1
 
+    @pytest.mark.it("Processes transport cancellations before completing a disconnect after a drop")
+    def test_drop_cancellations_precede_disconnect_completion(
+        self, stage, fake_pipeline_thread_queue
+    ):
+        call_order = []
+        subscribe_op = pipeline_ops_mqtt.MQTTSubscribeOperation(
+            topic="fake_topic", callback=lambda op, error: call_order.append("subscription")
+        )
+        stage.run_op(subscribe_op)
+        subscription_callback = stage.transport.subscribe.call_args.kwargs["callback"]
+        disconnect_op = pipeline_ops_base.DisconnectOperation(
+            callback=lambda op, error: call_order.append("disconnect")
+        )
+
+        def report_drop_and_cancellation():
+            current_thread = threading.current_thread()
+            original_thread_name = current_thread.name
+            current_thread.name = "paho"
+            try:
+                stage.transport.on_mqtt_connection_dropped_handler(
+                    transport_exceptions.ConnectionDroppedError("connection dropped")
+                )
+                subscription_callback(cancelled=True)
+            finally:
+                current_thread.name = original_thread_name
+
+        stage.transport.disconnect.side_effect = report_drop_and_cancellation
+
+        stage.run_op(disconnect_op)
+        fake_pipeline_thread_queue.run_all()
+
+        assert call_order == ["subscription", "disconnect"]
+        assert isinstance(subscribe_op.error, pipeline_exceptions.OperationCancelled)
+        assert disconnect_op.error is None
+        disconnected_events = [
+            call.args[0]
+            for call in stage.send_event_up.call_args_list
+            if isinstance(call.args[0], pipeline_events_base.DisconnectedEvent)
+        ]
+        assert len(disconnected_events) == 1
+
     @pytest.mark.it("Cancels any already pending connection operation")
     @pytest.mark.parametrize(
-        "pending_connection_op",
+        "pending_connection_op_type",
         [
             pytest.param(
-                pipeline_ops_base.ConnectOperation(callback=fake_callback),
+                pipeline_ops_base.ConnectOperation,
                 id="Pending ConnectOperation",
             ),
             pytest.param(
-                pipeline_ops_base.DisconnectOperation(callback=fake_callback),
+                pipeline_ops_base.DisconnectOperation,
                 id="Pending DisconnectOperation",
             ),
         ],
     )
     def test_pending_operation_cancelled(
-        self, mocker, stage, op, pending_connection_op, fake_pipeline_thread_queue
+        self, mocker, stage, op, pending_connection_op_type, fake_pipeline_thread_queue
     ):
         # Set up a pending op
+        pending_connection_op = pending_connection_op_type(callback=fake_callback)
         stage._pending_connection_op = pending_connection_op
         assert not pending_connection_op.completed
 
@@ -592,25 +634,11 @@ class TestMQTTTransportStageRunOpCalledWithDisconnectOperation(
         assert op.error is None
         assert stage._pending_connection_op is None
 
-    @pytest.mark.it(
-        "Performs an MQTT disconnect via the MQTTTransport, using the 'clear_inflight' option only if the operation is configured for a hard disconnect"
-    )
+    @pytest.mark.it("Performs an MQTT disconnect without an operation cancellation policy")
     def test_mqtt_disconnect(self, mocker, stage, op, fake_pipeline_thread_queue):
-        # Hard disconnect
-        assert op.hard is True
         stage.run_op(op)
         assert stage.transport.disconnect.call_count == 1
-        assert stage.transport.disconnect.call_args == mocker.call(clear_inflight=True)
-        fake_pipeline_thread_queue.run_next()
-
-        stage.transport.disconnect.reset_mock()
-
-        # Soft disconnect
-        soft_op = pipeline_ops_base.DisconnectOperation(callback=mocker.MagicMock())
-        soft_op.hard = False
-        stage.run_op(soft_op)
-        assert stage.transport.disconnect.call_count == 1
-        assert stage.transport.disconnect.call_args == mocker.call(clear_inflight=False)
+        assert stage.transport.disconnect.call_args == mocker.call()
         fake_pipeline_thread_queue.run_next()
 
     @pytest.mark.it("Sends a DisconnectedEvent when MQTTTransport.disconnect() returns")
@@ -637,18 +665,18 @@ class TestMQTTTransportStageRunOpCalledWithDisconnectOperation(
 
         assert op.completed
 
-    @pytest.mark.it("Does not apply unexpected-drop handling")
-    def test_does_not_apply_connection_drop_handling(self, stage, op, fake_pipeline_thread_queue):
+    @pytest.mark.it("Requests local operation abandonment only for a hard pipeline disconnect")
+    def test_does_not_apply_connection_drop_handling(
+        self, mocker, stage, op, fake_pipeline_thread_queue
+    ):
+        stage.transport.reset_mock()
         stage.run_op(op)
         fake_pipeline_thread_queue.run_next()
 
-        assert (
-            stage.transport._op_manager.complete_all_tracked_operations_as_cancelled.call_count == 0
-        )
-        assert (
-            stage.transport._op_manager.complete_non_resumable_operations_as_cancelled.call_count
-            == 0
-        )
+        expected_calls = [mocker.call.disconnect()]
+        if op.hard:
+            expected_calls.append(mocker.call.abort_pending_operations())
+        assert stage.transport.method_calls == expected_calls
         assert stage.report_background_exception.call_count == 0
 
     @pytest.mark.it(
@@ -659,6 +687,32 @@ class TestMQTTTransportStageRunOpCalledWithDisconnectOperation(
         stage.run_op(op)
         assert op.completed
         assert op.error is arbitrary_exception
+        assert stage.transport.abort_pending_operations.call_count == int(op.hard)
+
+    @pytest.mark.it("Does not replace a disconnection error with a later local-abandonment error")
+    def test_abandonment_failure(self, mocker, stage, arbitrary_exception):
+        op = pipeline_ops_base.DisconnectOperation(callback=mocker.MagicMock())
+        stage.transport.disconnect.side_effect = arbitrary_exception
+        stage.transport.abort_pending_operations.side_effect = RuntimeError("cleanup failed")
+
+        stage.run_op(op)
+
+        assert op.completed
+        assert op.error is arbitrary_exception
+        assert stage.transport.disconnect.call_count == 1
+        assert stage.transport.abort_pending_operations.call_count == 1
+
+    @pytest.mark.it("Reports abandonment failure after still closing the connection")
+    def test_abandonment_failure_after_disconnect(self, mocker, stage, arbitrary_exception):
+        op = pipeline_ops_base.DisconnectOperation(callback=mocker.MagicMock())
+        stage.transport.abort_pending_operations.side_effect = arbitrary_exception
+
+        stage.run_op(op)
+
+        assert op.completed
+        assert op.error is arbitrary_exception
+        assert stage.transport.disconnect.call_count == 1
+        assert stage._pending_connection_op is None
 
     @pytest.mark.it("Allows any BaseExceptions raised by MQTTTransport to propagate")
     def test_base_exception_propagates(self, stage, op, arbitrary_base_exception):
@@ -725,6 +779,20 @@ class TestMQTTTransportStageRunOpCalledWithMQTTPublishOperation(
 
         assert op.completed
         assert isinstance(op.error, pipeline_exceptions.OperationCancelled)
+
+    @pytest.mark.it("Ignores late publish completion after operation abandonment")
+    @pytest.mark.parametrize("cancelled", [False, True])
+    def test_late_completion(self, stage, op, cancelled):
+        callback = op.callback_stack[0]
+        stage.run_op(op)
+        transport_callback = stage.transport.publish.call_args.kwargs["callback"]
+        transport_callback(cancelled=True)
+        error = op.error
+
+        transport_callback(cancelled=cancelled)
+
+        assert callback.call_count == 1
+        assert op.error is error
 
     @pytest.mark.it(
         "Completes the operation using the exception that was raised, if an exception was raised from the MQTTTransport"
@@ -799,6 +867,20 @@ class TestMQTTTransportStageRunOpCalledWithMQTTSubscribeOperation(
         assert op.completed
         assert isinstance(op.error, pipeline_exceptions.OperationCancelled)
 
+    @pytest.mark.it("Ignores late subscribe completion after operation abandonment")
+    @pytest.mark.parametrize("cancelled", [False, True])
+    def test_late_completion(self, stage, op, cancelled):
+        callback = op.callback_stack[0]
+        stage.run_op(op)
+        transport_callback = stage.transport.subscribe.call_args.kwargs["callback"]
+        transport_callback(cancelled=True)
+        error = op.error
+
+        transport_callback(cancelled=cancelled)
+
+        assert callback.call_count == 1
+        assert op.error is error
+
     @pytest.mark.it(
         "Completes the operation using the exception that was raised, if an exception was raised from the MQTTTransport"
     )
@@ -858,6 +940,20 @@ class TestMQTTTransportStageRunOpCalledWithMQTTUnsubscribeOperation(
 
         assert op.completed
         assert isinstance(op.error, pipeline_exceptions.OperationCancelled)
+
+    @pytest.mark.it("Ignores late unsubscribe completion after operation abandonment")
+    @pytest.mark.parametrize("cancelled", [False, True])
+    def test_late_completion(self, stage, op, cancelled):
+        callback = op.callback_stack[0]
+        stage.run_op(op)
+        transport_callback = stage.transport.unsubscribe.call_args.kwargs["callback"]
+        transport_callback(cancelled=True)
+        error = op.error
+
+        transport_callback(cancelled=cancelled)
+
+        assert callback.call_count == 1
+        assert op.error is error
 
     @pytest.mark.it(
         "Completes the operation using the exception that was raised, if an exception was raised from the MQTTTransport"
@@ -936,7 +1032,9 @@ class TestMQTTTransportStageOnConnectionDroppedWithPendingDisconnectOperation(
     @pytest.mark.it(
         "Completes the pending DisconnectOperation successfully and removes its pending status"
     )
-    def test_disconnect_op_completed(self, stage, arbitrary_exception, pending_connection_op):
+    def test_disconnect_op_completed(
+        self, stage, arbitrary_exception, pending_connection_op, fake_pipeline_thread_queue
+    ):
         stage._pending_connection_op = pending_connection_op
         assert not pending_connection_op.completed
         assert pending_connection_op.error is None
@@ -945,8 +1043,25 @@ class TestMQTTTransportStageOnConnectionDroppedWithPendingDisconnectOperation(
         stage.transport.on_mqtt_connection_dropped_handler(arbitrary_exception)
 
         assert stage._pending_connection_op is None
+        assert not pending_connection_op.completed
+        fake_pipeline_thread_queue.run_all()
         assert pending_connection_op.completed
         assert pending_connection_op.error is None
+
+    @pytest.mark.it("Does not complete a replacement connection operation with the earlier drop")
+    def test_replacement_connection_op_preserved(
+        self, mocker, stage, arbitrary_exception, pending_connection_op, fake_pipeline_thread_queue
+    ):
+        stage._pending_connection_op = pending_connection_op
+        stage.transport.on_mqtt_connection_dropped_handler(arbitrary_exception)
+        replacement_op = pipeline_ops_base.ConnectOperation(callback=mocker.MagicMock())
+        stage._pending_connection_op = replacement_op
+
+        fake_pipeline_thread_queue.run_all()
+
+        assert pending_connection_op.completed
+        assert stage._pending_connection_op is replacement_op
+        assert not replacement_op.completed
 
     @pytest.mark.it("Applies connection-drop handling with a pending DisconnectOperation")
     @pytest.mark.parametrize(
@@ -961,27 +1076,11 @@ class TestMQTTTransportStageOnConnectionDroppedWithPendingDisconnectOperation(
     ):
         stage.nucleus.pipeline_configuration.connection_retry = connection_retry
         stage._pending_connection_op = pending_connection_op
+        stage.transport.reset_mock()
 
         stage.transport.on_mqtt_connection_dropped_handler(arbitrary_exception)
 
-        if connection_retry:
-            assert (
-                stage.transport._op_manager.complete_all_tracked_operations_as_cancelled.call_count
-                == 0
-            )
-            assert (
-                stage.transport._op_manager.complete_non_resumable_operations_as_cancelled.call_count
-                == 1
-            )
-        else:
-            assert (
-                stage.transport._op_manager.complete_all_tracked_operations_as_cancelled.call_count
-                == 1
-            )
-            assert (
-                stage.transport._op_manager.complete_non_resumable_operations_as_cancelled.call_count
-                == 0
-            )
+        assert stage.transport.method_calls == []
 
         assert stage.report_background_exception.call_count == 1
         background_exception = stage.report_background_exception.call_args.args[0]
@@ -992,16 +1091,14 @@ class TestMQTTTransportStageOnConnectionDroppedWithPendingDisconnectOperation(
         "Applies connection-drop handling before completing the pending DisconnectOperation"
     )
     @pytest.mark.parametrize(
-        "connection_retry, cleanup_method_name",
+        "connection_retry",
         [
             pytest.param(
                 False,
-                "complete_all_tracked_operations_as_cancelled",
                 id="Connection retry disabled",
             ),
             pytest.param(
                 True,
-                "complete_non_resumable_operations_as_cancelled",
                 id="Connection retry enabled",
             ),
         ],
@@ -1011,23 +1108,21 @@ class TestMQTTTransportStageOnConnectionDroppedWithPendingDisconnectOperation(
         stage,
         arbitrary_exception,
         connection_retry,
-        cleanup_method_name,
+        fake_pipeline_thread_queue,
     ):
         call_order = []
         stage.nucleus.pipeline_configuration.connection_retry = connection_retry
         stage.send_event_up.side_effect = lambda event: call_order.append(type(event))
-        cleanup_method = getattr(stage.transport._op_manager, cleanup_method_name)
-        cleanup_method.side_effect = lambda: call_order.append(cleanup_method_name)
         pending_connection_op = pipeline_ops_base.DisconnectOperation(
             callback=lambda op, error: call_order.append(type(op))
         )
         stage._pending_connection_op = pending_connection_op
 
         stage.transport.on_mqtt_connection_dropped_handler(arbitrary_exception)
+        fake_pipeline_thread_queue.run_all()
 
         assert call_order == [
             pipeline_events_base.DisconnectedEvent,
-            cleanup_method_name,
             pipeline_events_base.BackgroundExceptionEvent,
             pipeline_ops_base.DisconnectOperation,
         ]
@@ -1057,7 +1152,9 @@ class TestMQTTTransportStageOnConnectionDroppedWithPendingConnectOperation(
     @pytest.mark.it(
         "Completes the pending ConnectOperation unsuccessfully with the cause of the disconnection set as the error, and removes its pending status, if the cause is specified"
     )
-    def test_op_completed_with_cause(self, stage, arbitrary_exception, pending_connection_op):
+    def test_op_completed_with_cause(
+        self, stage, arbitrary_exception, pending_connection_op, fake_pipeline_thread_queue
+    ):
         stage._pending_connection_op = pending_connection_op
         assert not pending_connection_op.completed
         assert pending_connection_op.error is None
@@ -1066,6 +1163,7 @@ class TestMQTTTransportStageOnConnectionDroppedWithPendingConnectOperation(
         stage.transport.on_mqtt_connection_dropped_handler(arbitrary_exception)
 
         assert stage._pending_connection_op is None
+        fake_pipeline_thread_queue.run_all()
         assert pending_connection_op.completed
         assert pending_connection_op.error is arbitrary_exception
 
@@ -1077,11 +1175,10 @@ class TestMQTTTransportStageOnConnectionDroppedWithNoPendingConnectionOperation(
     MQTTTransportStageTestConfigComplex
 ):
     @pytest.mark.it(
-        "Completes all tracked MQTT operations as cancelled if connection retry is disabled"
+        "Leaves resumable operation abandonment to pipeline policy if connection retry is disabled"
     )
-    def test_completes_tracked_operations_without_retry(self, mocker, stage, arbitrary_exception):
-        stage.transport._op_manager = mocker.MagicMock()
-        mock_cancel = stage.transport._op_manager.complete_all_tracked_operations_as_cancelled
+    def test_preserves_resumable_tracking_without_retry(self, mocker, stage, arbitrary_exception):
+        mock_cancel = stage.transport.abort_pending_operations
         stage.nucleus.pipeline_configuration.connection_retry = False
         assert stage._pending_connection_op is None
         assert mock_cancel.call_count == 0
@@ -1089,28 +1186,42 @@ class TestMQTTTransportStageOnConnectionDroppedWithNoPendingConnectionOperation(
         # Trigger disconnect
         stage.transport.on_mqtt_connection_dropped_handler(arbitrary_exception)
 
-        assert mock_cancel.call_count == 1
-        assert mock_cancel.call_args == mocker.call()
+        assert mock_cancel.call_count == 0
 
     @pytest.mark.it(
-        "Preserves resumable publishes and cancels other MQTT operations if connection retry is enabled"
+        "Does not coordinate transport operation cleanup if connection retry is enabled"
     )
-    def test_cancels_non_resumable_operations_with_retry(self, mocker, stage, arbitrary_exception):
-        stage.transport._op_manager = mocker.MagicMock()
-        mock_cancel = stage.transport._op_manager.complete_all_tracked_operations_as_cancelled
-        mock_cancel_non_resumable = (
-            stage.transport._op_manager.complete_non_resumable_operations_as_cancelled
-        )
+    def test_transport_cleanup_is_encapsulated_with_retry(self, stage, arbitrary_exception):
+        stage.transport.reset_mock()
         stage.nucleus.pipeline_configuration.connection_retry = True
         assert stage._pending_connection_op is None
-        assert mock_cancel.call_count == 0
-        assert mock_cancel_non_resumable.call_count == 0
 
         # Trigger disconnect
         stage.transport.on_mqtt_connection_dropped_handler(arbitrary_exception)
 
-        assert mock_cancel.call_count == 0
-        assert mock_cancel_non_resumable.call_args == mocker.call()
+        assert stage.transport.method_calls == []
+
+    @pytest.mark.it(
+        "Abandons remaining SDK waits only after connection policy classifies a hard loss"
+    )
+    @pytest.mark.parametrize("hard", [False, True])
+    def test_hard_loss(self, stage, arbitrary_exception, hard):
+        call_order = []
+
+        def classify_loss(event):
+            if isinstance(event, pipeline_events_base.DisconnectedEvent):
+                event.hard = hard
+                call_order.append("classified")
+
+        stage.send_event_up.side_effect = classify_loss
+        stage.transport.abort_pending_operations.side_effect = lambda: call_order.append(
+            "cancelled"
+        )
+
+        stage.transport.on_mqtt_connection_dropped_handler(arbitrary_exception)
+
+        assert call_order == (["classified", "cancelled"] if hard else ["classified"])
+        assert stage.transport.abort_pending_operations.call_count == int(hard)
 
     @pytest.mark.it("Raises a ConnectionDroppedError as a background exception")
     def test_background_exception_raised(self, stage, arbitrary_exception):

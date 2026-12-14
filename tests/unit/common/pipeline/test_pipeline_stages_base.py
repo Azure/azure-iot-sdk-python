@@ -1643,6 +1643,116 @@ class TestCoordinateRequestAndResponseStageRunOpWithRequestAndResponseOperation(
         assert stage.pending_responses[uuid3] is op3
 
 
+@pytest.mark.describe("CoordinateRequestAndResponseStage - Stopping pipeline work")
+class TestCoordinateRequestAndResponseStageStopping(CoordinateRequestAndResponseStageTestConfig):
+    @pytest.fixture(
+        params=[pipeline_ops_base.DisconnectOperation, pipeline_ops_base.ShutdownPipelineOperation],
+        ids=["Hard disconnect", "Shutdown"],
+    )
+    def stop_op(self, mocker, request):
+        return request.param(callback=mocker.MagicMock())
+
+    @pytest.fixture
+    def pending_request(self, mocker, stage):
+        request = pipeline_ops_base.RequestAndResponseOperation(
+            request_type="twin",
+            method="GET",
+            resource_location="/",
+            request_body=" ",
+            callback=mocker.MagicMock(),
+        )
+        stage.run_op(request)
+        return request
+
+    @pytest.mark.it("Aborts a response wait after the request send has completed")
+    @pytest.mark.parametrize("stop_fails", [False, True])
+    def test_aborts_response_wait(self, mocker, stage, pending_request, stop_op, stop_fails):
+        stage.send_op_down.call_args.args[0].complete()
+        callback = pending_request.callback_stack[0]
+
+        stage.run_op(stop_op)
+
+        assert not pending_request.completed
+        assert stage.send_op_down.call_args == mocker.call(stop_op)
+
+        stop_op.complete(error=RuntimeError("teardown failed") if stop_fails else None)
+
+        assert pending_request.completed
+        assert isinstance(pending_request.error, pipeline_exceptions.OperationCancelled)
+        assert callback.call_count == 1
+        assert stage.pending_responses == {}
+
+    @pytest.mark.it("Does not abort requests started after abandonment began")
+    def test_preserves_new_request(self, mocker, stage, pending_request, stop_op):
+        stage.run_op(stop_op)
+        new_request = pipeline_ops_base.RequestAndResponseOperation(
+            request_type="twin",
+            method="GET",
+            resource_location="/",
+            request_body=" ",
+            callback=mocker.MagicMock(),
+        )
+        stage.run_op(new_request)
+
+        stop_op.complete()
+
+        assert pending_request.completed
+        assert not new_request.completed
+        assert list(stage.pending_responses.values()) == [new_request]
+
+    @pytest.mark.it("Does not complete a request again if its worker already failed")
+    def test_worker_completed_below(self, mocker, stage, pending_request, stop_op):
+        request_send = stage.send_op_down.call_args.args[0]
+        callback = pending_request.callback_stack[0]
+        stage.run_op(stop_op)
+
+        request_send.complete(error=pipeline_exceptions.OperationCancelled())
+        stop_op.complete()
+
+        assert callback.call_count == 1
+        assert stage.pending_responses == {}
+
+    @pytest.mark.it("Ignores a service response received after abandonment")
+    def test_late_response(self, mocker, stage, pending_request, stop_op):
+        request_id = next(iter(stage.pending_responses))
+        callback = pending_request.callback_stack[0]
+        stage.run_op(stop_op)
+        stop_op.complete()
+
+        stage.handle_pipeline_event(
+            pipeline_events_base.ResponseEvent(
+                request_id=request_id, status_code=200, response_body=b"{}"
+            )
+        )
+
+        assert callback.call_count == 1
+        assert stage.pending_responses == {}
+
+    @pytest.mark.it("Preserves response waits during a soft pipeline disconnect")
+    def test_soft_disconnect(self, mocker, stage, pending_request):
+        disconnect_op = pipeline_ops_base.DisconnectOperation(callback=mocker.MagicMock())
+        disconnect_op.hard = False
+
+        stage.run_op(disconnect_op)
+        disconnect_op.complete()
+
+        assert not pending_request.completed
+        assert list(stage.pending_responses.values()) == [pending_request]
+
+    @pytest.mark.it("Cancels response waits only when connection loss is classified as hard")
+    @pytest.mark.parametrize("hard", [False, True])
+    def test_connection_loss(self, mocker, stage, pending_request, hard):
+        event = pipeline_events_base.DisconnectedEvent(hard=hard)
+
+        stage.handle_pipeline_event(event)
+
+        assert pending_request.completed is hard
+        if hard:
+            assert isinstance(pending_request.error, pipeline_exceptions.OperationCancelled)
+            assert stage.pending_responses == {}
+        assert stage.send_event_up.call_args == mocker.call(event)
+
+
 @pytest.mark.describe(
     "CoordinateRequestAndResponseStage - .run_op() -- Called with an arbitrary other operation"
 )
@@ -2007,6 +2117,22 @@ retryable_ops = [
 retryable_exceptions = [pipeline_exceptions.OperationTimeout]
 
 
+@pytest.mark.describe("OpTimeoutStage - Timeout callback after operation abandonment")
+class TestOpTimeoutStageAbortedOperation(OpTimeoutStageTestConfig):
+    @pytest.mark.it("Ignores an already-queued timeout callback for a completed operation")
+    def test_late_timeout(self, mocker, stage, mock_timer):
+        callback = mocker.MagicMock()
+        op = pipeline_ops_mqtt.MQTTSubscribeOperation(topic="some/topic", callback=callback)
+        stage.run_op(op)
+        timeout_callback = mock_timer.call_args.args[1]
+
+        op.complete(error=pipeline_exceptions.OperationCancelled())
+        timeout_callback()
+
+        assert callback.call_count == 1
+        assert op.timeout_timer is None
+
+
 class RetryStageTestConfig(object):
     @pytest.fixture
     def cls_type(self):
@@ -2049,6 +2175,129 @@ pipeline_stage_test.add_base_pipeline_stage_tests(
     stage_test_config_class=RetryStageTestConfig,
     extended_stage_instantiation_test_class=RetryStageInstantiationTests,
 )
+
+
+@pytest.mark.describe("RetryStage - Stopping pipeline work")
+class TestRetryStageStopping(RetryStageTestConfig):
+    @pytest.fixture(
+        params=[pipeline_ops_base.DisconnectOperation, pipeline_ops_base.ShutdownPipelineOperation],
+        ids=["Hard disconnect", "Shutdown"],
+    )
+    def stop_op(self, mocker, request):
+        return request.param(callback=mocker.MagicMock())
+
+    @pytest.fixture
+    def pending_retry(self, mocker, stage, mock_timer):
+        op = pipeline_ops_mqtt.MQTTSubscribeOperation(
+            topic="some/topic", callback=mocker.MagicMock()
+        )
+        stage.run_op(op)
+        op.complete(error=pipeline_exceptions.OperationTimeout())
+        return op
+
+    @pytest.mark.it("Stops parked retry timers and completes their operations after lower cleanup")
+    @pytest.mark.parametrize("stop_fails", [False, True])
+    def test_aborts_parked_retry(self, mocker, stage, pending_retry, stop_op, stop_fails):
+        timer = pending_retry.retry_timer
+
+        stage.run_op(stop_op)
+
+        assert stage.ops_waiting_to_retry == []
+        assert timer.cancel.call_count == 1
+        assert pending_retry.retry_timer is None
+        assert not pending_retry.completed
+        assert stage.send_op_down.call_args == mocker.call(stop_op)
+
+        stop_op.complete(error=RuntimeError("teardown failed") if stop_fails else None)
+
+        assert pending_retry.completed
+        assert isinstance(pending_retry.error, pipeline_exceptions.OperationCancelled)
+
+    @pytest.mark.it("Does not complete an operation again if lower cleanup already completed it")
+    def test_already_completed(self, mocker, stage, pending_retry, stop_op):
+        callback = pending_retry.callback_stack[0]
+        stage.run_op(stop_op)
+
+        pending_retry.complete(error=pipeline_exceptions.OperationCancelled())
+        stop_op.complete()
+
+        assert callback.call_count == 1
+
+    @pytest.mark.it("Ignores a retry callback that was already queued when abandonment began")
+    def test_late_retry(self, mocker, stage, pending_retry, mock_timer, stop_op):
+        retry_callback = mock_timer.call_args.args[1]
+        stage.run_op(stop_op)
+        call_count = stage.run_op.call_count
+
+        retry_callback()
+        stop_op.complete()
+        retry_callback()
+
+        assert stage.run_op.call_count == call_count
+        assert stage.ops_waiting_to_retry == []
+
+    @pytest.mark.it("Clears a retry parked by a timeout while lower abandonment is in progress")
+    def test_timeout_during_stop(self, mocker, stage, mock_timer, stop_op):
+        pending_op = pipeline_ops_mqtt.MQTTSubscribeOperation(
+            topic="some/topic", callback=mocker.MagicMock()
+        )
+        stage.run_op(pending_op)
+        stage.run_op(stop_op)
+
+        pending_op.complete(error=pipeline_exceptions.OperationTimeout())
+        retry_timer = pending_op.retry_timer
+        pending_op.complete(error=pipeline_exceptions.OperationCancelled())
+        stop_op.complete()
+
+        assert pending_op.completed
+        assert pending_op.retry_timer is None
+        assert retry_timer.cancel.call_count == 1
+        assert stage.ops_waiting_to_retry == []
+
+    @pytest.mark.it("Preserves retries scheduled after abandonment began")
+    def test_preserves_new_retry(self, mocker, stage, pending_retry, mock_timer, stop_op):
+        stage.run_op(stop_op)
+        mock_timer.return_value = mocker.MagicMock()
+        new_retry = pipeline_ops_mqtt.MQTTSubscribeOperation(
+            topic="other/topic", callback=mocker.MagicMock()
+        )
+        stage.run_op(new_retry)
+        new_retry.complete(error=pipeline_exceptions.OperationTimeout())
+
+        stop_op.complete()
+
+        assert pending_retry.completed
+        assert not new_retry.completed
+        assert stage.ops_waiting_to_retry == [new_retry]
+        assert new_retry.retry_timer.cancel.call_count == 0
+
+    @pytest.mark.it("Preserves parked retries during a soft disconnect")
+    def test_soft_disconnect(self, mocker, stage, pending_retry):
+        disconnect_op = pipeline_ops_base.DisconnectOperation(callback=mocker.MagicMock())
+        disconnect_op.hard = False
+        timer = pending_retry.retry_timer
+
+        stage.run_op(disconnect_op)
+        disconnect_op.complete()
+
+        assert not pending_retry.completed
+        assert stage.ops_waiting_to_retry == [pending_retry]
+        assert timer.cancel.call_count == 0
+
+    @pytest.mark.it("Cancels parked retries only after an upward loss event is classified as hard")
+    @pytest.mark.parametrize("hard", [False, True])
+    def test_connection_loss(self, mocker, stage, pending_retry, hard):
+        event = pipeline_events_base.DisconnectedEvent()
+        stage.send_event_up.side_effect = lambda event: setattr(event, "hard", hard)
+        timer = pending_retry.retry_timer
+
+        stage.handle_pipeline_event(event)
+
+        assert pending_retry.completed is hard
+        assert timer.cancel.call_count == int(hard)
+        if hard:
+            assert stage.ops_waiting_to_retry == []
+            assert isinstance(pending_retry.error, pipeline_exceptions.OperationCancelled)
 
 
 # NOTE: Although there is a branch in the implementation that distinguishes between
@@ -2642,10 +2891,11 @@ class TestConnectionStateStageRunOpWithDisconnectOperation(
         assert timer_mock.cancel.call_count == 1
 
     @pytest.mark.it(
-        "Completes the operation without changing the state if the pipeline is already in a DISCONNECTED state"
+        "Completes a soft disconnect without changing the state if already DISCONNECTED"
     )
     def test_connected_state_change(self, stage, op):
         assert not op.completed
+        op.hard = False
         stage.nucleus.connection_state = ConnectionState.DISCONNECTED
 
         stage.run_op(op)
@@ -2753,6 +3003,193 @@ class TestConnectionStateStageRunOpWithDisconnectOperation(
         assert stage.run_op.call_count == len(queued_ops)
         for i in range(len(queued_ops)):
             assert stage.run_op.call_args_list[i] == mocker.call(queued_ops[i])
+
+
+@pytest.mark.describe("ConnectionStateStage - Hard disconnect policy")
+class TestConnectionStateStageHardDisconnectPolicy(ConnectionStateStageTestConfig):
+    @pytest.mark.it("Sends hard disconnect through all lower stages even if already disconnected")
+    @pytest.mark.parametrize("state", [ConnectionState.CONNECTED, ConnectionState.DISCONNECTED])
+    def test_hard_disconnect_is_forwarded(self, mocker, stage, state):
+        stage.nucleus.connection_state = state
+        op = pipeline_ops_base.DisconnectOperation(callback=mocker.MagicMock())
+
+        stage.run_op(op)
+
+        assert not op.completed
+        assert stage.nucleus.connection_state is ConnectionState.DISCONNECTING
+        assert stage.send_op_down.call_args == mocker.call(op)
+        assert stage.send_event_up.call_count == 0
+
+    @pytest.mark.it(
+        "Holds later connection operations until an already-disconnected hard stop finishes"
+    )
+    def test_preserves_later_connection(self, mocker, stage):
+        stage.nucleus.connection_state = ConnectionState.DISCONNECTED
+        disconnect_op = pipeline_ops_base.DisconnectOperation(callback=mocker.MagicMock())
+        next_connect = pipeline_ops_base.ConnectOperation(callback=mocker.MagicMock())
+        stage.run_op(disconnect_op)
+
+        stage.run_op(next_connect)
+
+        assert stage.waiting_ops.qsize() == 1
+        assert stage.send_op_down.call_count == 1
+
+        stage.handle_pipeline_event(pipeline_events_base.DisconnectedEvent())
+        disconnect_op.complete()
+
+        assert disconnect_op.completed
+        assert not next_connect.completed
+        assert stage.send_op_down.call_args == mocker.call(next_connect)
+        assert stage.waiting_ops.empty()
+
+    @pytest.mark.it(
+        "Keeps the original error when a hard stop of an already-closed connection fails"
+    )
+    def test_already_disconnected_failure(self, mocker, stage, arbitrary_exception):
+        stage.nucleus.connection_state = ConnectionState.DISCONNECTED
+        op = pipeline_ops_base.DisconnectOperation(callback=mocker.MagicMock())
+        stage.run_op(op)
+
+        op.complete(error=arbitrary_exception)
+
+        assert op.completed
+        assert op.error is arbitrary_exception
+        assert stage.nucleus.connection_state is ConnectionState.DISCONNECTED
+        assert not stage._disconnecting_from_disconnected
+
+    @pytest.mark.it("Marks no-retry connection loss as hard before sending the event up")
+    def test_drop_without_retry(self, mocker, stage):
+        stage.nucleus.connection_state = ConnectionState.CONNECTED
+        stage.nucleus.pipeline_configuration.connection_retry = False
+        event = pipeline_events_base.DisconnectedEvent()
+        classifications = []
+        stage.send_event_up.side_effect = lambda event: classifications.append(event.hard)
+
+        stage.handle_pipeline_event(event)
+        next_connect = pipeline_ops_base.ConnectOperation(callback=mocker.MagicMock())
+        stage.run_op(next_connect)
+
+        assert classifications == [True]
+        assert stage.send_event_up.call_args == mocker.call(event)
+        assert stage.send_op_down.call_args == mocker.call(next_connect)
+
+    @pytest.mark.it("Does not abandon the session's operations during automatic recovery")
+    def test_drop_with_retry(self, mocker, stage, mock_timer):
+        stage.nucleus.connection_state = ConnectionState.CONNECTED
+        stage.nucleus.pipeline_configuration.connection_retry = True
+
+        event = pipeline_events_base.DisconnectedEvent()
+        stage.handle_pipeline_event(event)
+
+        assert stage.send_event_up.call_count == 1
+        assert isinstance(
+            stage.send_event_up.call_args.args[0], pipeline_events_base.DisconnectedEvent
+        )
+        assert event.hard is False
+
+    @pytest.mark.it("Cancels only the queued operations present when hard disconnect arrives")
+    def test_queued_operation_snapshot(self, mocker, stage):
+        stage.nucleus.connection_state = ConnectionState.DISCONNECTED
+        old_op = pipeline_ops_base.ConnectOperation(callback=mocker.MagicMock())
+        new_op = pipeline_ops_base.ConnectOperation(callback=mocker.MagicMock())
+        stage.waiting_ops.put_nowait(old_op)
+        disconnect_op = pipeline_ops_base.DisconnectOperation(callback=mocker.MagicMock())
+
+        stage.run_op(disconnect_op)
+        stage.run_op(new_op)
+
+        assert stage.send_op_down.call_args == mocker.call(disconnect_op)
+        assert old_op.completed
+        assert isinstance(old_op.error, pipeline_exceptions.OperationCancelled)
+        assert not new_op.completed
+        assert stage.waiting_ops.get_nowait() is new_op
+
+    @pytest.mark.it(
+        "Suppresses redundant disconnection notifications after an already-disconnected stop"
+    )
+    def test_no_duplicate_disconnection(self, mocker, stage):
+        stage.nucleus.connection_state = ConnectionState.DISCONNECTED
+        disconnect_op = pipeline_ops_base.DisconnectOperation(callback=mocker.MagicMock())
+        stage.run_op(disconnect_op)
+
+        stage.handle_pipeline_event(pipeline_events_base.DisconnectedEvent())
+        disconnect_op.complete()
+
+        assert stage.nucleus.connection_state is ConnectionState.DISCONNECTED
+        assert stage.send_event_up.call_count == 0
+        assert not stage._disconnecting_from_disconnected
+
+    @pytest.mark.it("Rejects new work during shutdown without waiting for broker cleanup")
+    def test_shutdown_rejects_new_work(self, mocker, stage):
+        stage.nucleus.connection_state = ConnectionState.DISCONNECTED
+        shutdown_op = pipeline_ops_base.ShutdownPipelineOperation(callback=mocker.MagicMock())
+        stage.run_op(shutdown_op)
+        new_op = pipeline_ops_base.ConnectOperation(callback=mocker.MagicMock())
+
+        stage.run_op(new_op)
+
+        assert new_op.completed
+        assert isinstance(new_op.error, pipeline_exceptions.PipelineNotRunning)
+        assert not shutdown_op.completed
+
+        assert stage.send_op_down.call_args == mocker.call(shutdown_op)
+        shutdown_op.complete()
+        assert stage.nucleus.connection_state is ConnectionState.DISCONNECTED
+
+    @pytest.mark.it(
+        "Does not reconnect or request additional cancellation if the connection drops during shutdown"
+    )
+    def test_drop_during_shutdown(self, mocker, stage, mock_timer):
+        stage.nucleus.connection_state = ConnectionState.CONNECTED
+        stage.nucleus.pipeline_configuration.connection_retry = True
+        stage.run_op(pipeline_ops_base.ShutdownPipelineOperation(callback=mocker.MagicMock()))
+
+        event = pipeline_events_base.DisconnectedEvent()
+        stage.handle_pipeline_event(event)
+
+        assert stage.send_event_up.call_count == 1
+        assert event.hard is False
+        assert mock_timer.call_count == 0
+
+    @pytest.mark.it("Ignores a reconnect timer callback queued before explicit stop")
+    @pytest.mark.parametrize(
+        "operation_type",
+        [pipeline_ops_base.DisconnectOperation, pipeline_ops_base.ShutdownPipelineOperation],
+    )
+    def test_cancelled_reconnect_timer(self, mocker, stage, mock_timer, operation_type):
+        stage.nucleus.connection_state = ConnectionState.DISCONNECTED
+        stage._start_reconnect_timer(10)
+        timer_callback = mock_timer.call_args.args[1]
+
+        stop_op = operation_type(callback=mocker.MagicMock())
+        stage.run_op(stop_op)
+        timer_callback()
+
+        assert stage.send_op_down.call_args == mocker.call(stop_op)
+        assert stage.send_op_down.call_count == 1
+        if isinstance(stop_op, pipeline_ops_base.DisconnectOperation):
+            stage.handle_pipeline_event(pipeline_events_base.DisconnectedEvent())
+
+        stop_op.complete()
+        call_count = stage.send_op_down.call_count
+        timer_callback()
+
+        assert stage.send_op_down.call_count == call_count
+        assert stage.reconnect_timer is None
+
+    @pytest.mark.it("Does not let an old reconnect callback consume a replacement timer")
+    def test_replaced_reconnect_timer(self, mocker, stage, mock_timer):
+        stage.nucleus.connection_state = ConnectionState.DISCONNECTED
+        stage._start_reconnect_timer(10)
+        old_callback = mock_timer.call_args.args[1]
+        mock_timer.return_value = mocker.MagicMock()
+        stage._start_reconnect_timer(20)
+        replacement_timer = stage.reconnect_timer
+
+        old_callback()
+
+        assert stage.reconnect_timer is replacement_timer
+        assert stage.send_op_down.call_count == 0
 
 
 @pytest.mark.describe(
@@ -3424,11 +3861,8 @@ class TestConnectionStateStageOCCURRENCEReconnectTimerExpires(ConnectionStateSta
         self, mocker, stage, trigger_stage_retry_timer_completion, state, mock_timer
     ):
         stage.nucleus.connection_state = state
-        # Have to replace the timer with a manual mock here because mocked classes always
-        # return the same object, but we want to show that the object is replaced, so need
-        # to make something different.
-        stage.reconnect_timer = mocker.MagicMock()
         old_reconnect_timer = stage.reconnect_timer
+        mock_timer.return_value = mocker.MagicMock()
 
         trigger_stage_retry_timer_completion()
 

@@ -260,11 +260,15 @@ class DisconnectOperation(PipelineOperation):
     This operation is in the group of base operations because disconnecting is a common operation that many clients might need to do.
 
     Even though this is an base operation, it will most likely be handled by a more specific stage (such as an IoTHub or MQTT stage).
+
+    A hard disconnect abandons pending SDK work as well as closing the connection. Set hard to
+    False for a temporary disconnection that preserves resumable work. This is pipeline policy,
+    not a request to reset protocol session state or undo operations already received remotely.
     """
 
     def __init__(self, callback):
-        self.hard = True  # Indicates if this is a "hard" disconnect that kills in-flight ops
         super().__init__(callback)
+        self.hard = True
 
 
 class EnableFeatureOperation(PipelineOperation):

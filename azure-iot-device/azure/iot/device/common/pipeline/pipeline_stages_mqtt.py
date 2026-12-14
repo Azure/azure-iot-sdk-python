@@ -164,15 +164,32 @@ class MQTTTransportStage(PipelineStage):
                 # operation. Otherwise, complete the explicit disconnection path now.
                 logger.info("{}: MQTT disconnected".format(self.name))
                 self.send_event_up(pipeline_events_base.DisconnectedEvent())
-                self._complete_pending_connection_op_after_disconnect()
-
-            try:
-                self.transport.disconnect(clear_inflight=op.hard)
-            except Exception as e:
-                logger.info("transport.disconnect raised error while disconnecting")
-                logger.info(traceback.format_exc())
                 self._pending_connection_op = None
-                op.complete(error=e)
+                self._complete_connection_op_after_disconnect(op)
+
+            disconnect_error = None
+            try:
+                try:
+                    self.transport.disconnect()
+                except Exception as e:
+                    logger.info("transport.disconnect raised error while disconnecting")
+                    logger.info(traceback.format_exc())
+                    disconnect_error = e
+            finally:
+                if op.hard:
+                    try:
+                        self.transport.abort_pending_operations()
+                    except Exception as e:
+                        logger.info(
+                            "transport.abort_pending_operations raised error while disconnecting"
+                        )
+                        logger.info(traceback.format_exc())
+                        if disconnect_error is None:
+                            disconnect_error = e
+
+            if disconnect_error is not None:
+                self._pending_connection_op = None
+                op.complete(error=disconnect_error)
             else:
                 on_disconnect_returned()
 
@@ -210,6 +227,8 @@ class MQTTTransportStage(PipelineStage):
 
             @pipeline_thread.invoke_on_pipeline_thread_nowait
             def on_publish_complete(cancelled=False):
+                if op.completed:
+                    return
                 if cancelled:
                     op.complete(
                         error=pipeline_exceptions.OperationCancelled(
@@ -234,6 +253,8 @@ class MQTTTransportStage(PipelineStage):
 
             @pipeline_thread.invoke_on_pipeline_thread_nowait
             def on_subscribe_complete(cancelled=False, error=None):
+                if op.completed:
+                    return
                 if cancelled:
                     op.complete(
                         error=pipeline_exceptions.OperationCancelled(
@@ -258,6 +279,8 @@ class MQTTTransportStage(PipelineStage):
 
             @pipeline_thread.invoke_on_pipeline_thread_nowait
             def on_unsubscribe_complete(cancelled=False):
+                if op.completed:
+                    return
                 if cancelled:
                     op.complete(
                         error=pipeline_exceptions.OperationCancelled(
@@ -295,72 +318,43 @@ class MQTTTransportStage(PipelineStage):
     def _on_mqtt_connection_dropped(self, cause):
         """Handle a transport-reported unexpected connection loss."""
         logger.info("{}: MQTT connection dropped unexpectedly: {}".format(self.name, cause))
-        self.send_event_up(pipeline_events_base.DisconnectedEvent())
+        connection_op = self._pending_connection_op
+        self._pending_connection_op = None
+        event = pipeline_events_base.DisconnectedEvent()
         try:
-            self._reconcile_mqtt_operation_tracking_after_connection_drop()
-
+            self.send_event_up(event)
+            if event.hard:
+                self.transport.abort_pending_operations()
             # Higher layers will see that we're disconnected and may reconnect as necessary.
             error = transport_exceptions.ConnectionDroppedError("Unexpected disconnection")
             error.__cause__ = cause
             self.report_background_exception(error)
         finally:
             # Completion callbacks can synchronously start work on a replacement connection.
-            self._complete_pending_connection_op_after_disconnect(cause)
+            if connection_op:
+
+                @pipeline_thread.invoke_on_pipeline_thread_deferred
+                def on_drop_processed():
+                    self._complete_connection_op_after_disconnect(connection_op, cause)
+
+                on_drop_processed()
 
     @pipeline_thread.runs_on_pipeline_thread
-    def _reconcile_mqtt_operation_tracking_after_connection_drop(self):
-        """Reconcile MQTT operation tracking with the connection recovery policy.
+    def _complete_connection_op_after_disconnect(self, connection_op, cause=None):
+        """Complete the claimed connection operation after queued disconnection callbacks."""
+        if isinstance(connection_op, pipeline_ops_base.DisconnectOperation):
+            logger.debug("{}: Completing pending disconnect op".format(self.name))
+            connection_op.complete()
 
-        This cannot be encapsulated inside the MQTTTransport because it has to do with
-        connection_retry policy.
-        """
-
-        # If there is no connection retry, complete tracked MQTT operations as cancelled so
-        # they do not remain pending indefinitely.
-        if not self.nucleus.pipeline_configuration.connection_retry:
-            logger.debug(
-                "{}: Connection Retry disabled - completing tracked MQTT operations as cancelled".format(
-                    self.name
-                )
-            )
-            # TODO: Remove private access to the op manager (this layer shouldn't know about it)
-            # This is a stopgap. I didn't want to invest too much infrastructure into a cancel flow
-            # given that future development of individual operation cancels might affect the
-            # approach to completing tracked transport operations as cancelled.
-            self.transport._op_manager.complete_all_tracked_operations_as_cancelled()
         else:
             logger.debug(
-                "{}: Connection Retry enabled - preserving resumable PUBLISH tracking and completing non-resumable MQTT operations as cancelled".format(
-                    self.name
+                "{}: Completing pending {} after disconnection".format(
+                    self.name, connection_op.name
                 )
             )
-            self.transport._op_manager.complete_non_resumable_operations_as_cancelled()
-
-    @pipeline_thread.runs_on_pipeline_thread
-    def _complete_pending_connection_op_after_disconnect(self, cause=None):
-        """Complete a pending connection operation after disconnection effects are applied."""
-        if self._pending_connection_op:
-
-            connection_op = self._pending_connection_op
-
-            if isinstance(connection_op, pipeline_ops_base.DisconnectOperation):
-                logger.debug("{}: Completing pending disconnect op".format(self.name))
-                # Disconnect complete, no longer pending
-                self._pending_connection_op = None
-                connection_op.complete()
-
+            if cause:
+                connection_op.complete(error=cause)
             else:
-                logger.debug(
-                    "{}: Completing pending {} after disconnection".format(
-                        self.name, connection_op.name
-                    )
+                connection_op.complete(
+                    error=transport_exceptions.ConnectionDroppedError("transport disconnected")
                 )
-                # Clear and complete the pending operation.
-                self._pending_connection_op = None
-                # Complete
-                if cause:
-                    connection_op.complete(error=cause)
-                else:
-                    connection_op.complete(
-                        error=transport_exceptions.ConnectionDroppedError("transport disconnected")
-                    )

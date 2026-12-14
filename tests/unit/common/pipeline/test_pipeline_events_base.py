@@ -42,6 +42,18 @@ pipeline_event_test.add_event_test(
     keyword_arguments={},
 )
 
+
+@pytest.mark.describe("DisconnectedEvent - Pipeline recovery policy")
+class TestDisconnectedEventPolicy(object):
+    @pytest.mark.it("Does not abandon work before connection policy classifies the loss")
+    def test_default(self):
+        assert pipeline_events_base.DisconnectedEvent().hard is False
+
+    @pytest.mark.it("Can report a loss for which recovery will not continue")
+    def test_hard(self):
+        assert pipeline_events_base.DisconnectedEvent(hard=True).hard is True
+
+
 pipeline_event_test.add_event_test(
     cls=pipeline_events_base.NewSasTokenRequiredEvent,
     module=this_module,

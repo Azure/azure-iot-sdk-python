@@ -144,15 +144,16 @@ def trigger_on_unsubscribe(mqtt_client, mid):
 
 
 def register_publish(manager, mid, callback=None, qos=1):
-    manager.register_operation(
-        mid=mid,
-        callback=callback,
-        operation_type={
-            0: OperationType.PUBLISH_QOS_0,
-            1: OperationType.PUBLISH_QOS_1,
-            2: OperationType.PUBLISH_QOS_2,
-        }[qos],
-    )
+    with manager.operation_context():
+        manager.register_operation(
+            mid=mid,
+            callback=callback,
+            operation_type={
+                0: OperationType.PUBLISH_QOS_0,
+                1: OperationType.PUBLISH_QOS_1,
+                2: OperationType.PUBLISH_QOS_2,
+            }[qos],
+        )
 
 
 class CancellationCallbackLockProbe(object):
@@ -1475,24 +1476,22 @@ class TestDisconnect(object):
 
         assert transport._connection_lifecycle._state is ConnectionState.DISCONNECTED
 
-    @pytest.mark.it(
-        "Completes tracked operations as cancelled after an already-completed disconnect"
-    )
-    def test_no_connection_error_code_clears_inflight(self, mocker, mock_mqtt_client, transport):
+    @pytest.mark.it("Cancels non-resumable operations after an already-completed disconnect")
+    def test_no_connection_error_code_cancels_subscription(
+        self, mocker, mock_mqtt_client, transport
+    ):
         callback = mocker.MagicMock()
         transport.subscribe(topic=fake_topic, qos=fake_qos, callback=callback)
         mock_mqtt_client.disconnect.return_value = mqtt.MQTT_ERR_NO_CONN
 
-        transport.disconnect(clear_inflight=True)
+        transport.disconnect()
 
         assert callback.call_count == 1
         assert callback.call_args == mocker.call(cancelled=True)
+        assert transport._op_manager._pending_operations == {}
 
-    @pytest.mark.it(
-        "Completes tracked operations as cancelled if the clear_inflight parameter is True"
-    )
-    def test_clear_inflight_completes_tracked_operations(self, mocker, mock_mqtt_client, transport):
-        # Set up a pending publish
+    @pytest.mark.it("Preserves resumable publish tracking and cancels pending subscriptions")
+    def test_preserves_resumable_operation_tracking(self, mocker, mock_mqtt_client, transport):
         pub_callback = mocker.MagicMock(name="pub cb")
         pub_mid = "1"
         message_info = mqtt.MQTTMessageInfo(pub_mid)
@@ -1500,134 +1499,54 @@ class TestDisconnect(object):
         mock_mqtt_client.publish.return_value = message_info
         transport.publish(topic=fake_topic, payload=fake_payload, callback=pub_callback)
 
-        # Set up a pending subscribe
         sub_callback = mocker.MagicMock(name="sub_cb")
         sub_mid = "2"
         mock_mqtt_client.subscribe.return_value = (fake_rc, sub_mid)
         transport.subscribe(topic=fake_topic, qos=fake_qos, callback=sub_callback)
 
-        # Operations are pending
+        transport.disconnect()
+
         assert pub_callback.call_count == 0
-        assert sub_callback.call_count == 0
-
-        # Disconnect and clear tracked operations
-        transport.disconnect(clear_inflight=True)
-
-        # Tracked operations were completed as cancelled
-        assert pub_callback.call_count == 1
-        assert pub_callback.call_args == mocker.call(cancelled=True)
         assert sub_callback.call_count == 1
         assert sub_callback.call_args == mocker.call(cancelled=True)
+        assert set(transport._op_manager._pending_operations) == {pub_mid}
+        assert transport._op_manager._cancelled_operation_mids == {sub_mid}
+
+    @pytest.mark.it("Preserves pending operation tracking if disconnect fails")
+    def test_failure_preserves_tracking(
+        self, mocker, mock_mqtt_client, transport, arbitrary_exception
+    ):
+        callback = mocker.MagicMock()
+        transport.publish(fake_topic, fake_payload, callback=callback)
+        mock_mqtt_client.disconnect.side_effect = arbitrary_exception
+
+        with pytest.raises(errors.ProtocolClientError):
+            transport.disconnect()
+
+        assert callback.call_count == 0
+        assert transport._op_manager._pending_operations[fake_mid].callback is callback
 
     @pytest.mark.it(
-        "Invokes cancellation callbacks after releasing the lifecycle lock on hard disconnect"
+        "Cancels non-resumable operations outside the lifecycle lock even if teardown fails"
     )
-    def test_clear_inflight_callback_after_lifecycle_lock_release(
-        self, mock_mqtt_client, transport
+    @pytest.mark.parametrize("failure", ["disconnect", "loop_stop", "return_code"])
+    def test_failure_cancels_subscription(
+        self, mock_mqtt_client, transport, arbitrary_exception, failure
     ):
         callback_probe = CancellationCallbackLockProbe(transport._connection_lock)
         transport.subscribe(fake_topic, callback=callback_probe)
+        if failure == "return_code":
+            mock_mqtt_client.disconnect.return_value = mqtt.MQTT_ERR_INVAL
+        else:
+            getattr(mock_mqtt_client, failure).side_effect = arbitrary_exception
 
-        transport.disconnect(clear_inflight=True)
-
-        assert callback_probe.call_count == 1
-        assert callback_probe.cancelled is True
-        assert callback_probe.lock_was_held is False
-
-    @pytest.mark.it(
-        "Preserves resumable publish tracking and cancels non-resumable operations if clear_inflight is False"
-    )
-    def test_clear_inflight_false_preserves_resumable_publish_tracking(
-        self, mocker, mock_mqtt_client, transport
-    ):
-        # Set up a pending publish
-        pub_callback = mocker.MagicMock(name="pub cb")
-        pub_mid = "1"
-        message_info = mqtt.MQTTMessageInfo(pub_mid)
-        message_info.rc = fake_rc
-        mock_mqtt_client.publish.return_value = message_info
-        transport.publish(topic=fake_topic, payload=fake_payload, callback=pub_callback)
-
-        # Set up a pending subscribe
-        sub_callback = mocker.MagicMock(name="sub_cb")
-        sub_mid = "2"
-        mock_mqtt_client.subscribe.return_value = (fake_rc, sub_mid)
-        transport.subscribe(topic=fake_topic, qos=fake_qos, callback=sub_callback)
-
-        # Operations are pending
-        assert pub_callback.call_count == 0
-        assert sub_callback.call_count == 0
-
-        # Disconnect
-        transport.disconnect(clear_inflight=False)
-
-        # Only resumable publish tracking remains pending
-        assert pub_callback.call_count == 0
-        assert sub_callback.call_args == mocker.call(cancelled=True)
-        assert list(transport._op_manager._pending_operations) == [pub_mid]
-        assert transport._op_manager._pending_operations[pub_mid].callback is pub_callback
-        assert (
-            transport._op_manager._pending_operations[pub_mid].operation_type
-            is OperationType.PUBLISH_QOS_1
-        )
-        assert transport._op_manager._cancelled_operation_mids == {sub_mid}
-
-    @pytest.mark.it(
-        "Completes QoS 0 publish as cancelled after releasing the lifecycle lock if clear_inflight is False"
-    )
-    def test_clear_inflight_false_cancels_qos_zero_publish(self, mock_mqtt_client, transport):
-        callback_probe = CancellationCallbackLockProbe(transport._connection_lock)
-        mid = "1"
-        message_info = mqtt.MQTTMessageInfo(mid)
-        message_info.rc = fake_rc
-        mock_mqtt_client.publish.return_value = message_info
-        transport.publish(topic=fake_topic, payload=fake_payload, qos=0, callback=callback_probe)
-
-        transport.disconnect(clear_inflight=False)
+        with pytest.raises(Exception):
+            transport.disconnect()
 
         assert callback_probe.call_count == 1
         assert callback_probe.cancelled is True
         assert callback_probe.lock_was_held is False
         assert transport._op_manager._pending_operations == {}
-        assert transport._op_manager._cancelled_operation_mids == {mid}
-
-    @pytest.mark.it(
-        "Preserves resumable publish tracking and cancels non-resumable operations by default"
-    )
-    def test_default_preserves_resumable_publish_tracking(
-        self, mocker, mock_mqtt_client, transport
-    ):
-        # Set up a pending publish
-        pub_callback = mocker.MagicMock(name="pub cb")
-        pub_mid = "1"
-        message_info = mqtt.MQTTMessageInfo(pub_mid)
-        message_info.rc = fake_rc
-        mock_mqtt_client.publish.return_value = message_info
-        transport.publish(topic=fake_topic, payload=fake_payload, callback=pub_callback)
-
-        # Set up a pending subscribe
-        sub_callback = mocker.MagicMock(name="sub_cb")
-        sub_mid = "2"
-        mock_mqtt_client.subscribe.return_value = (fake_rc, sub_mid)
-        transport.subscribe(topic=fake_topic, qos=fake_qos, callback=sub_callback)
-
-        # Operations are pending
-        assert pub_callback.call_count == 0
-        assert sub_callback.call_count == 0
-
-        # Disconnect
-        transport.disconnect()
-
-        # Only resumable publish tracking remains pending
-        assert pub_callback.call_count == 0
-        assert sub_callback.call_args == mocker.call(cancelled=True)
-        assert list(transport._op_manager._pending_operations) == [pub_mid]
-        assert transport._op_manager._pending_operations[pub_mid].callback is pub_callback
-        assert (
-            transport._op_manager._pending_operations[pub_mid].operation_type
-            is OperationType.PUBLISH_QOS_1
-        )
-        assert transport._op_manager._cancelled_operation_mids == {sub_mid}
 
     @pytest.mark.it("Stops MQTT Network Loop when disconnect does not raise an exception")
     def test_calls_loop_stop_on_success(self, mocker, mock_mqtt_client, transport):
@@ -1647,6 +1566,233 @@ class TestDisconnect(object):
 
         assert mock_mqtt_client.loop_stop.call_count == 1
         assert mock_mqtt_client.loop_stop.call_args == mocker.call()
+
+
+@pytest.mark.describe("MQTTTransport - .abort_pending_operations()")
+class TestAbortPendingOperations(object):
+    @pytest.mark.it("Abandons operation tracking while already disconnected")
+    def test_disconnected(self, mocker, mock_mqtt_client, transport):
+        callback = mocker.MagicMock()
+        transport.publish(fake_topic, fake_payload, callback=callback)
+
+        transport.abort_pending_operations()
+
+        assert callback.call_count == 1
+        assert callback.call_args == mocker.call(cancelled=True)
+        assert mock_mqtt_client.disconnect.call_count == 0
+        assert mock_mqtt_client.loop_stop.call_count == 0
+
+    @pytest.mark.it("Completes tracked operations as cancelled")
+    def test_completes_tracked_operations(self, mocker, mock_mqtt_client, transport):
+        # Set up a pending publish
+        pub_callback = mocker.MagicMock(name="pub cb")
+        pub_mid = "1"
+        message_info = mqtt.MQTTMessageInfo(pub_mid)
+        message_info.rc = fake_rc
+        mock_mqtt_client.publish.return_value = message_info
+        transport.publish(topic=fake_topic, payload=fake_payload, callback=pub_callback)
+
+        # Set up a pending subscribe
+        sub_callback = mocker.MagicMock(name="sub_cb")
+        sub_mid = "2"
+        mock_mqtt_client.subscribe.return_value = (fake_rc, sub_mid)
+        transport.subscribe(topic=fake_topic, qos=fake_qos, callback=sub_callback)
+
+        # Operations are pending
+        assert pub_callback.call_count == 0
+        assert sub_callback.call_count == 0
+
+        transport.abort_pending_operations()
+
+        # Tracked operations were completed as cancelled
+        assert pub_callback.call_count == 1
+        assert pub_callback.call_args == mocker.call(cancelled=True)
+        assert sub_callback.call_count == 1
+        assert sub_callback.call_args == mocker.call(cancelled=True)
+
+    @pytest.mark.it("Invokes cancellation callbacks without holding the lifecycle lock")
+    def test_callback_without_lifecycle_lock(self, mock_mqtt_client, transport):
+        callback_probe = CancellationCallbackLockProbe(transport._connection_lock)
+        transport.subscribe(fake_topic, callback=callback_probe)
+
+        transport.abort_pending_operations()
+
+        assert callback_probe.call_count == 1
+        assert callback_probe.cancelled is True
+        assert callback_probe.lock_was_held is False
+
+
+@pytest.mark.describe("MQTTTransport - Operation cleanup after connection closure")
+class TestConnectionClosureOperationCleanup(object):
+    @pytest.fixture(params=["disconnect", "connection_drop"])
+    def close_connection(self, request, mock_mqtt_client, transport):
+        transport.connect(fake_password)
+        if request.param == "disconnect":
+            return transport.disconnect
+        return lambda: trigger_on_disconnect(mock_mqtt_client)
+
+    @pytest.mark.it("Preserves resumable publish tracking and cancels non-resumable operations")
+    def test_preserves_resumable_publish_tracking(
+        self, mocker, mock_mqtt_client, transport, close_connection
+    ):
+        # Set up a pending publish
+        pub_callback = mocker.MagicMock(name="pub cb")
+        pub_mid = "1"
+        message_info = mqtt.MQTTMessageInfo(pub_mid)
+        message_info.rc = fake_rc
+        mock_mqtt_client.publish.return_value = message_info
+        transport.publish(topic=fake_topic, payload=fake_payload, callback=pub_callback)
+
+        # Set up a pending subscribe
+        sub_callback = mocker.MagicMock(name="sub_cb")
+        sub_mid = "2"
+        mock_mqtt_client.subscribe.return_value = (fake_rc, sub_mid)
+        transport.subscribe(topic=fake_topic, qos=fake_qos, callback=sub_callback)
+
+        # Operations are pending
+        assert pub_callback.call_count == 0
+        assert sub_callback.call_count == 0
+
+        close_connection()
+
+        # Only resumable publish tracking remains pending
+        assert pub_callback.call_count == 0
+        assert sub_callback.call_args == mocker.call(cancelled=True)
+        assert list(transport._op_manager._pending_operations) == [pub_mid]
+        assert transport._op_manager._pending_operations[pub_mid].callback is pub_callback
+        assert (
+            transport._op_manager._pending_operations[pub_mid].operation_type
+            is OperationType.PUBLISH_QOS_1
+        )
+        assert transport._op_manager._cancelled_operation_mids == {sub_mid}
+
+    @pytest.mark.it("Completes QoS 0 publish as cancelled without holding the lifecycle lock")
+    def test_cancels_qos_zero_publish(self, mock_mqtt_client, transport, close_connection):
+        callback_probe = CancellationCallbackLockProbe(transport._connection_lock)
+        mid = "1"
+        message_info = mqtt.MQTTMessageInfo(mid)
+        message_info.rc = fake_rc
+        mock_mqtt_client.publish.return_value = message_info
+        transport.publish(topic=fake_topic, payload=fake_payload, qos=0, callback=callback_probe)
+
+        close_connection()
+
+        assert callback_probe.call_count == 1
+        assert callback_probe.cancelled is True
+        assert callback_probe.lock_was_held is False
+        assert transport._op_manager._pending_operations == {}
+        assert transport._op_manager._cancelled_operation_mids == {mid}
+
+    @pytest.mark.it("Cancels non-resumable operations whose Paho call returns after closure")
+    @pytest.mark.parametrize(
+        "method, kwargs, resumable",
+        [
+            ("subscribe", {"topic": fake_topic}, False),
+            ("unsubscribe", {"topic": fake_topic}, False),
+            ("publish", {"topic": fake_topic, "payload": fake_payload, "qos": 0}, False),
+            ("publish", {"topic": fake_topic, "payload": fake_payload, "qos": 1}, True),
+            ("publish", {"topic": fake_topic, "payload": fake_payload, "qos": 2}, True),
+        ],
+        ids=["SUBSCRIBE", "UNSUBSCRIBE", "QoS 0 PUBLISH", "QoS 1 PUBLISH", "QoS 2 PUBLISH"],
+    )
+    def test_closure_before_registration(
+        self, mocker, mock_mqtt_client, transport, close_connection, method, kwargs, resumable
+    ):
+        callback = mocker.MagicMock()
+        paho_method = getattr(mock_mqtt_client, method)
+        result = paho_method.return_value
+
+        def close_before_return(*args, **kwargs):
+            close_connection()
+            return result
+
+        paho_method.side_effect = close_before_return
+
+        getattr(transport, method)(callback=callback, **kwargs)
+
+        if resumable:
+            assert callback.call_count == 0
+            assert transport._op_manager._pending_operations[fake_mid].callback is callback
+        else:
+            assert callback.call_count == 1
+            assert callback.call_args == mocker.call(cancelled=True)
+            assert transport._op_manager._pending_operations == {}
+
+    @pytest.mark.it("Cancels a subscription registered on another thread after connection closure")
+    def test_closure_during_concurrent_registration(
+        self, mocker, mock_mqtt_client, transport, close_connection, run_in_daemon_thread
+    ):
+        callback = mocker.MagicMock()
+        call_started = threading.Event()
+        release_call = threading.Event()
+        result = mock_mqtt_client.subscribe.return_value
+
+        def subscribe_until_released(*args, **kwargs):
+            call_started.set()
+            assert release_call.wait(timeout=1)
+            return result
+
+        mock_mqtt_client.subscribe.side_effect = subscribe_until_released
+        subscribe_future = run_in_daemon_thread(transport.subscribe, fake_topic, callback=callback)
+        try:
+            assert call_started.wait(timeout=1)
+            close_connection()
+        finally:
+            release_call.set()
+
+        subscribe_future.result(timeout=1)
+
+        assert callback.call_count == 1
+        assert callback.call_args == mocker.call(cancelled=True)
+        assert transport._op_manager._pending_operations == {}
+
+    @pytest.mark.it(
+        "Honors acknowledgment received before closure even if registration occurs later"
+    )
+    def test_acknowledged_before_closure(
+        self, mocker, mock_mqtt_client, transport, close_connection
+    ):
+        callback = mocker.MagicMock()
+        result = mock_mqtt_client.subscribe.return_value
+
+        def acknowledge_then_close(*args, **kwargs):
+            trigger_on_subscribe(mock_mqtt_client, fake_mid)
+            close_connection()
+            return result
+
+        mock_mqtt_client.subscribe.side_effect = acknowledge_then_close
+
+        transport.subscribe(fake_topic, callback=callback)
+
+        assert callback.call_count == 1
+        assert callback.call_args == mocker.call()
+        assert transport._op_manager._pending_operations == {}
+        assert transport._op_manager._unknown_operation_completions == {}
+
+    @pytest.mark.it("Does not cancel operations started on a later connection")
+    def test_new_connection(self, mocker, mock_mqtt_client, transport, close_connection):
+        close_connection()
+        transport.connect(fake_password)
+        callback = mocker.MagicMock()
+
+        transport.subscribe(fake_topic, callback=callback)
+
+        assert callback.call_count == 0
+        assert transport._op_manager._pending_operations[fake_mid].callback is callback
+
+    @pytest.mark.it("Cancels non-resumable tracking when a connection attempt times out")
+    def test_failed_connect(self, mocker, mock_mqtt_client, transport):
+        callback = mocker.MagicMock()
+        mock_mqtt_client.loop_start.side_effect = lambda: (
+            transport.subscribe(fake_topic, callback=callback) or mqtt.MQTT_ERR_SUCCESS
+        )
+
+        with pytest.raises(errors.ConnectionTimeoutError):
+            transport.connect(fake_password, timeout=0)
+
+        assert callback.call_count == 1
+        assert callback.call_args == mocker.call(cancelled=True)
+        assert transport._op_manager._pending_operations == {}
 
 
 @pytest.mark.describe("MQTTTransport - OCCURRENCE: MQTT connection dropped")
@@ -1704,6 +1850,27 @@ class TestConnectionDropped(object):
         assert connection_dropped_handler.call_count == 1
         assert isinstance(connection_dropped_handler.call_args.args[0], error_case["error"])
         assert str(connection_dropped_handler.call_args.args[0]) == str(error_case["reason_code"])
+
+    @pytest.mark.it(
+        "Reports connection loss before delivering non-resumable operation cancellations"
+    )
+    def test_drop_notification_before_cancellation(
+        self, mock_mqtt_client, transport, reason_code_success_or_failure
+    ):
+        call_order = []
+        transport.on_mqtt_connection_dropped_handler = lambda cause: call_order.append("drop")
+        transport.connect(fake_password)
+
+        def on_cancelled(cancelled=False):
+            assert cancelled
+            assert transport._connection_lifecycle._state is ConnectionState.DISCONNECTED
+            call_order.append("cancelled")
+
+        transport.subscribe(fake_topic, callback=on_cancelled)
+
+        trigger_on_disconnect(mock_mqtt_client, reason_code=reason_code_success_or_failure)
+
+        assert call_order == ["drop", "cancelled"]
 
     @pytest.mark.it("Does not report an explicit disconnect as a connection drop")
     def test_explicit_disconnect_not_reported(
@@ -1837,12 +2004,16 @@ class TestConnectionDropped(object):
     ):
         connection_dropped_handler = mocker.MagicMock(side_effect=arbitrary_exception)
         transport.on_mqtt_connection_dropped_handler = connection_dropped_handler
+        callback = mocker.MagicMock()
 
         transport.connect(fake_password)
+        transport.subscribe(fake_topic, callback=callback)
         trigger_on_disconnect(mock_mqtt_client)
 
         # Callback was called, but exception did not propagate
         assert connection_dropped_handler.call_count == 1
+        assert callback.call_count == 1
+        assert callback.call_args == mocker.call(cancelled=True)
 
     @pytest.mark.it(
         "Allows any BaseExceptions raised in on_mqtt_connection_dropped_handler to propagate"
@@ -1852,11 +2023,15 @@ class TestConnectionDropped(object):
     ):
         connection_dropped_handler = mocker.MagicMock(side_effect=arbitrary_base_exception)
         transport.on_mqtt_connection_dropped_handler = connection_dropped_handler
+        callback = mocker.MagicMock()
 
         transport.connect(fake_password)
+        transport.subscribe(fake_topic, callback=callback)
         with pytest.raises(arbitrary_base_exception.__class__) as e_info:
             trigger_on_disconnect(mock_mqtt_client)
         assert e_info.value is arbitrary_base_exception
+        assert callback.call_count == 1
+        assert callback.call_args == mocker.call(cancelled=True)
 
     @pytest.mark.it("Does not call Paho's disconnect() method after a connection drop")
     def test_doesnt_call_disconnect(self, mock_mqtt_client, transport):
@@ -3141,6 +3316,82 @@ class TestOperationManagerOperationContext(object):
         assert manager._cancelled_operation_mids == set()
         assert manager._unknown_operation_completions == {}
 
+    @pytest.mark.it("Restores the outer operation context after an inner context exits")
+    @pytest.mark.parametrize("exceptional_exit", [False, True])
+    def test_nested_context_restores_generation(self, mocker, exceptional_exit):
+        manager = OperationManager()
+        outer_callback = mocker.MagicMock()
+        inner_callback = mocker.MagicMock()
+
+        with manager.operation_context():
+            outer_generation = manager._thread_state.operation_generation
+            manager.complete_non_resumable_operations_as_cancelled()
+            try:
+                with manager.operation_context():
+                    manager.register_operation(1, inner_callback, OperationType.SUBSCRIBE)
+                    if exceptional_exit:
+                        raise ValueError("exit nested context")
+            except ValueError:
+                pass
+
+            assert manager._thread_state.operation_generation == outer_generation
+            assert manager._cancelled_mid_completion_deferral_count == 1
+            manager.register_operation(2, outer_callback, OperationType.SUBSCRIBE)
+
+        assert inner_callback.call_count == 0
+        assert outer_callback.call_args == mocker.call(cancelled=True)
+        assert set(manager._pending_operations) == {1}
+        assert manager._cancelled_mid_completion_deferral_count == 0
+        assert not hasattr(manager._thread_state, "operation_generation")
+
+    @pytest.mark.it(
+        "Keeps operation and connection context state independent in either nesting order"
+    )
+    @pytest.mark.parametrize(
+        "outer_context, inner_context",
+        [
+            ("operation_context", "connection_context"),
+            ("connection_context", "operation_context"),
+        ],
+    )
+    def test_independent_context_lifetimes(self, outer_context, inner_context):
+        manager = OperationManager()
+
+        with getattr(manager, outer_context)():
+            with getattr(manager, inner_context)():
+                assert manager._thread_state.operation_generation == manager._connection_generation
+                deferred_cancellations = manager._thread_state.deferred_cancellations
+                assert deferred_cancellations == []
+                manager.register_operation(1, None, OperationType.SUBSCRIBE)
+
+            if outer_context == "operation_context":
+                assert not hasattr(manager._thread_state, "deferred_cancellations")
+                manager.register_operation(2, None, OperationType.SUBSCRIBE)
+            else:
+                assert manager._thread_state.deferred_cancellations is deferred_cancellations
+                with pytest.raises(RuntimeError, match="requires an active operation_context"):
+                    manager.register_operation(2, None, OperationType.SUBSCRIBE)
+
+        assert not hasattr(manager._thread_state, "operation_generation")
+        assert not hasattr(manager._thread_state, "deferred_cancellations")
+
+    @pytest.mark.it("Allows each thread to register using its own operation context")
+    def test_concurrent_contexts(self, run_in_daemon_thread):
+        manager = OperationManager()
+
+        def register_on_other_thread():
+            with manager.operation_context():
+                manager.register_operation(2, None, OperationType.SUBSCRIBE)
+
+        with manager.operation_context():
+            register_future = run_in_daemon_thread(register_on_other_thread)
+            register_future.result(timeout=1)
+            assert manager._cancelled_mid_completion_deferral_count == 1
+            manager.register_operation(1, None, OperationType.SUBSCRIBE)
+
+        assert set(manager._pending_operations) == {1, 2}
+        assert manager._cancelled_mid_completion_deferral_count == 0
+
 
 @pytest.mark.describe("OperationManager - .register_operation()")
 class TestOperationManagerRegisterOperation(object):
@@ -3150,6 +3401,75 @@ class TestOperationManagerRegisterOperation(object):
             return mocker.MagicMock()
         else:
             return None
+
+    @pytest.mark.it("Rejects registration without an operation context before changing tracking")
+    @pytest.mark.parametrize("operation_type", list(OperationType))
+    @pytest.mark.parametrize("mid_state", ["new", "pending", "completed", "cancelled"])
+    def test_requires_operation_context(self, mocker, operation_type, mid_state):
+        manager = OperationManager()
+        mid = 1
+        original_callback = mocker.MagicMock()
+        callback = mocker.MagicMock()
+        if mid_state in ("pending", "cancelled"):
+            with manager.operation_context():
+                manager.register_operation(mid, original_callback, operation_type)
+            if mid_state == "cancelled":
+                manager.complete_all_tracked_operations_as_cancelled()
+        elif mid_state == "completed":
+            manager.complete_operation(mid)
+        pending_operations = manager._pending_operations.copy()
+        unknown_completions = manager._unknown_operation_completions.copy()
+        cancelled_mids = manager._cancelled_operation_mids.copy()
+
+        with pytest.raises(RuntimeError, match="requires an active operation_context"):
+            manager.register_operation(mid, callback, operation_type)
+
+        assert manager._pending_operations == pending_operations
+        assert manager._unknown_operation_completions == unknown_completions
+        assert manager._cancelled_operation_mids == cancelled_mids
+        assert callback.call_count == 0
+
+    @pytest.mark.it("Rejects registration after its operation context has exited")
+    @pytest.mark.parametrize("exceptional_exit", [False, True])
+    def test_context_has_exited(self, exceptional_exit):
+        manager = OperationManager()
+        try:
+            with manager.operation_context():
+                if exceptional_exit:
+                    raise ValueError("exit operation context")
+        except ValueError:
+            pass
+
+        with pytest.raises(RuntimeError, match="requires an active operation_context"):
+            manager.register_operation(1, None, OperationType.SUBSCRIBE)
+
+        assert manager._pending_operations == {}
+        assert manager._cancelled_mid_completion_deferral_count == 0
+
+    @pytest.mark.it("Does not accept a context owned by another manager")
+    def test_other_manager_context(self):
+        manager = OperationManager()
+        other_manager = OperationManager()
+
+        with other_manager.operation_context():
+            with pytest.raises(RuntimeError, match="requires an active operation_context"):
+                manager.register_operation(1, None, OperationType.SUBSCRIBE)
+
+        assert manager._pending_operations == {}
+
+    @pytest.mark.it("Does not accept a context active only on another thread")
+    def test_other_thread_context(self, run_in_daemon_thread):
+        manager = OperationManager()
+
+        with manager.operation_context():
+            register_future = run_in_daemon_thread(
+                manager.register_operation, 1, None, OperationType.SUBSCRIBE
+            )
+            with pytest.raises(RuntimeError, match="requires an active operation_context"):
+                register_future.result(timeout=1)
+            assert manager._cancelled_mid_completion_deferral_count == 1
+
+        assert manager._pending_operations == {}
 
     @pytest.mark.it("Begins tracking a pending operation for a new MID")
     @pytest.mark.parametrize(
@@ -3221,9 +3541,10 @@ class TestOperationManagerRegisterOperation(object):
         error = errors.ProtocolClientError("subscription rejected")
 
         manager.complete_operation(mid, error=error)
-        manager.register_operation(
-            mid=mid, callback=callback, operation_type=OperationType.SUBSCRIBE
-        )
+        with manager.operation_context():
+            manager.register_operation(
+                mid=mid, callback=callback, operation_type=OperationType.SUBSCRIBE
+            )
 
         assert callback.call_count == 1
         assert callback.call_args == mocker.call(error=error)
@@ -3266,33 +3587,34 @@ class TestOperationManagerRegisterOperation(object):
         # Record a completion before the operation is registered
         manager.complete_operation(mid)
 
-        # Set up mock tracking
-        lock_spy = mocker.spy(manager, "_lock")
-        mock_tracker = mocker.MagicMock()
-        calls_during_lock = []
+        with manager.operation_context():
+            # Set up mock tracking
+            lock_spy = mocker.spy(manager, "_lock")
+            mock_tracker = mocker.MagicMock()
+            calls_during_lock = []
 
-        # When the lock enters, start recording calls to callback
-        # When the lock exits, copy the list of calls.
+            # When the lock enters, start recording calls to callback
+            # When the lock exits, copy the list of calls.
 
-        def track_mocks():
-            mock_tracker.attach_mock(cb_mock, "cb")
+            def track_mocks():
+                mock_tracker.attach_mock(cb_mock, "cb")
 
-        def stop_tracking_mocks(*args):
-            local_calls_during_lock = calls_during_lock  # do this for python2 compat
-            local_calls_during_lock += copy.copy(mock_tracker.mock_calls)
-            mock_tracker.reset_mock()
+            def stop_tracking_mocks(*args):
+                local_calls_during_lock = calls_during_lock  # do this for python2 compat
+                local_calls_during_lock += copy.copy(mock_tracker.mock_calls)
+                mock_tracker.reset_mock()
 
-        lock_spy.__enter__.side_effect = track_mocks
-        lock_spy.__exit__.side_effect = stop_tracking_mocks
+            lock_spy.__enter__.side_effect = track_mocks
+            lock_spy.__exit__.side_effect = stop_tracking_mocks
 
-        # Register operation that was already completed
-        register_publish(manager, mid, cb_mock)
+            # Register operation that was already completed
+            manager.register_operation(mid, cb_mock, OperationType.PUBLISH_QOS_1)
 
-        # Callback WAS called, but...
-        assert cb_mock.call_count == 1
+            # Callback WAS called, but...
+            assert cb_mock.call_count == 1
 
-        # Callback WAS NOT called while the lock was held
-        assert mocker.call.cb() not in calls_during_lock
+            # Callback WAS NOT called while the lock was held
+            assert mocker.call.cb() not in calls_during_lock
 
 
 @pytest.mark.describe("OperationManager - .complete_operation()")
@@ -3330,9 +3652,10 @@ class TestOperationManagerCompleteOperation(object):
         callback = mocker.MagicMock()
         error = errors.ProtocolClientError("subscription rejected")
 
-        manager.register_operation(
-            mid=mid, callback=callback, operation_type=OperationType.SUBSCRIBE
-        )
+        with manager.operation_context():
+            manager.register_operation(
+                mid=mid, callback=callback, operation_type=OperationType.SUBSCRIBE
+            )
         manager.complete_operation(mid, error=error)
 
         assert callback.call_count == 1
@@ -3443,12 +3766,14 @@ class TestOperationManagerCompleteNonResumableOperationsAsCancelled(object):
         register_publish(manager, mid=1, callback=qos_one_publish_callback, qos=1)
         register_publish(manager, mid=2, callback=qos_two_publish_callback, qos=2)
         register_publish(manager, mid=3, callback=qos_zero_publish_callback, qos=0)
-        manager.register_operation(
-            mid=4, callback=subscribe_callback, operation_type=OperationType.SUBSCRIBE
-        )
-        manager.register_operation(
-            mid=5, callback=unsubscribe_callback, operation_type=OperationType.UNSUBSCRIBE
-        )
+        with manager.operation_context():
+            manager.register_operation(
+                mid=4, callback=subscribe_callback, operation_type=OperationType.SUBSCRIBE
+            )
+        with manager.operation_context():
+            manager.register_operation(
+                mid=5, callback=unsubscribe_callback, operation_type=OperationType.UNSUBSCRIBE
+            )
 
         manager.complete_non_resumable_operations_as_cancelled()
 
@@ -3468,7 +3793,10 @@ class TestOperationManagerCompleteNonResumableOperationsAsCancelled(object):
     def test_discards_late_completion(self, mocker):
         manager = OperationManager()
         callback = mocker.MagicMock()
-        manager.register_operation(mid=1, callback=callback, operation_type=OperationType.SUBSCRIBE)
+        with manager.operation_context():
+            manager.register_operation(
+                mid=1, callback=callback, operation_type=OperationType.SUBSCRIBE
+            )
         manager.complete_non_resumable_operations_as_cancelled()
 
         assert callback.call_args == mocker.call(cancelled=True)
@@ -3497,6 +3825,78 @@ class TestOperationManagerCompleteNonResumableOperationsAsCancelled(object):
 
 @pytest.mark.describe("OperationManager - .connection_context()")
 class TestOperationManagerConnectionContext(object):
+    @pytest.mark.it("Rejects nested connection contexts without disturbing deferred callbacks")
+    def test_rejects_nested_context(self, mocker):
+        manager = OperationManager()
+        callback = mocker.MagicMock()
+        with manager.operation_context():
+            manager.register_operation(1, callback, OperationType.PUBLISH_QOS_1)
+
+        with manager.connection_context():
+            manager.complete_all_tracked_operations_as_cancelled()
+            pending_callbacks = manager._thread_state.deferred_cancellations
+
+            with pytest.raises(RuntimeError, match="cannot be nested on the same thread"):
+                with manager.connection_context():
+                    pytest.fail("Nested connection context must reject entry")
+
+            assert manager._thread_state.deferred_cancellations is pending_callbacks
+            assert callback.call_count == 0
+
+        assert callback.call_count == 1
+        assert callback.call_args == mocker.call(cancelled=True)
+        assert not hasattr(manager._thread_state, "deferred_cancellations")
+
+    @pytest.mark.it("Unwinds the outer context if nested entry raises and permits later entry")
+    def test_nested_context_error_unwinds_outer(self, mocker):
+        manager = OperationManager()
+        callback = mocker.MagicMock()
+        register_publish(manager, mid=1, callback=callback)
+
+        with pytest.raises(RuntimeError, match="cannot be nested on the same thread"):
+            with manager.connection_context():
+                manager.complete_all_tracked_operations_as_cancelled()
+                with manager.connection_context():
+                    pytest.fail("Nested connection context must reject entry")
+
+        assert callback.call_count == 1
+        assert callback.call_args == mocker.call(cancelled=True)
+        assert not hasattr(manager._thread_state, "deferred_cancellations")
+
+        with manager.connection_context():
+            assert manager._thread_state.deferred_cancellations == []
+
+    @pytest.mark.it("Allows a cancellation callback to enter a new connection context after exit")
+    def test_callback_can_reenter(self):
+        manager = OperationManager()
+        cancellations = []
+
+        def on_cancelled(cancelled=False):
+            with manager.connection_context():
+                cancellations.append(cancelled)
+
+        register_publish(manager, mid=1, callback=on_cancelled)
+
+        with manager.connection_context():
+            manager.complete_all_tracked_operations_as_cancelled()
+            assert cancellations == []
+
+        assert cancellations == [True]
+
+    @pytest.mark.it("Keeps connection contexts isolated between threads")
+    def test_concurrent_contexts(self, run_in_daemon_thread):
+        manager = OperationManager()
+
+        def enter_on_other_thread():
+            with manager.connection_context():
+                return manager._thread_state.deferred_cancellations
+
+        with manager.connection_context():
+            pending_callbacks = manager._thread_state.deferred_cancellations
+            other_callbacks = run_in_daemon_thread(enter_on_other_thread).result(timeout=1)
+            assert other_callbacks is not pending_callbacks
+            assert manager._thread_state.deferred_cancellations is pending_callbacks
+
     @pytest.mark.it("Defers cancellation callbacks without deferring tracking cleanup")
     def test_defers_callbacks_only(self, mocker):
         manager = OperationManager()
@@ -3521,8 +3921,12 @@ class TestOperationManagerCompleteAllTrackedOperationsAsCancelled(object):
 
         # Register pending operations
         register_publish(manager, mid=1)
-        manager.register_operation(mid=2, callback=None, operation_type=OperationType.SUBSCRIBE)
-        manager.register_operation(mid=3, callback=None, operation_type=OperationType.UNSUBSCRIBE)
+        with manager.operation_context():
+            manager.register_operation(mid=2, callback=None, operation_type=OperationType.SUBSCRIBE)
+        with manager.operation_context():
+            manager.register_operation(
+                mid=3, callback=None, operation_type=OperationType.UNSUBSCRIBE
+            )
         assert len(manager._pending_operations) == 3
 
         # Complete tracked operations as cancelled
@@ -3552,8 +3956,14 @@ class TestOperationManagerCompleteAllTrackedOperationsAsCancelled(object):
         cb_mock1 = mocker.MagicMock()
         register_publish(manager, mid=1, callback=cb_mock1)
         cb_mock2 = mocker.MagicMock()
-        manager.register_operation(mid=2, callback=cb_mock2, operation_type=OperationType.SUBSCRIBE)
-        manager.register_operation(mid=3, callback=None, operation_type=OperationType.UNSUBSCRIBE)
+        with manager.operation_context():
+            manager.register_operation(
+                mid=2, callback=cb_mock2, operation_type=OperationType.SUBSCRIBE
+            )
+        with manager.operation_context():
+            manager.register_operation(
+                mid=3, callback=None, operation_type=OperationType.UNSUBSCRIBE
+            )
         assert cb_mock1.call_count == 0
         assert cb_mock2.call_count == 0
 
@@ -3601,7 +4011,10 @@ class TestOperationManagerCompleteAllTrackedOperationsAsCancelled(object):
 
         # Set up operations and save the callback
         register_publish(manager, mid=1, callback=cb_mock1)
-        manager.register_operation(mid=2, callback=cb_mock2, operation_type=OperationType.SUBSCRIBE)
+        with manager.operation_context():
+            manager.register_operation(
+                mid=2, callback=cb_mock2, operation_type=OperationType.SUBSCRIBE
+            )
 
         # Set up mock tracking
         lock_spy = mocker.spy(manager, "_lock")

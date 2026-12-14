@@ -79,10 +79,24 @@ class DisconnectOperationTestConfig(object):
         return kwargs
 
 
+class DisconnectOperationInstantiationTests(DisconnectOperationTestConfig):
+    @pytest.mark.it("Defaults to a hard pipeline disconnect")
+    def test_hard_default(self, cls_type, init_kwargs):
+        op = cls_type(**init_kwargs)
+        assert op.hard is True
+
+    @pytest.mark.it("Allows a temporary disconnection without blanket operation cancellation")
+    def test_soft_disconnect(self, cls_type, init_kwargs):
+        op = cls_type(**init_kwargs)
+        op.hard = False
+        assert op.hard is False
+
+
 pipeline_ops_test.add_operation_tests(
     test_module=this_module,
     op_class_under_test=pipeline_ops_base.DisconnectOperation,
     op_test_config_class=DisconnectOperationTestConfig,
+    extended_op_instantiation_test_class=DisconnectOperationInstantiationTests,
 )
 
 

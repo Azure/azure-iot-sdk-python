@@ -628,7 +628,18 @@ class CoordinateRequestAndResponseStage(PipelineStage):
 
     @pipeline_thread.runs_on_pipeline_thread
     def _run_op(self, op):
-        if isinstance(op, pipeline_ops_base.RequestAndResponseOperation):
+        if (isinstance(op, pipeline_ops_base.DisconnectOperation) and op.hard) or isinstance(
+            op, pipeline_ops_base.ShutdownPipelineOperation
+        ):
+            pending_responses = list(self.pending_responses.items())
+
+            def on_stop_complete(op, error):
+                self._cancel_pending_responses(pending_responses)
+
+            op.add_callback(on_stop_complete)
+            self.send_op_down(op)
+
+        elif isinstance(op, pipeline_ops_base.RequestAndResponseOperation):
             # Convert RequestAndResponseOperation operation into a RequestOperation operation
             # and send it down.  A lower level will convert the RequestOperation into an
             # actual protocol client operation.  The RequestAndResponseOperation operation will be
@@ -704,6 +715,18 @@ class CoordinateRequestAndResponseStage(PipelineStage):
         self.send_op_down(new_op)
 
     @pipeline_thread.runs_on_pipeline_thread
+    def _cancel_pending_responses(self, pending_responses):
+        for request_id, pending_op in pending_responses:
+            if self.pending_responses.get(request_id) is pending_op:
+                del self.pending_responses[request_id]
+                if not pending_op.completed:
+                    pending_op.complete(
+                        error=pipeline_exceptions.OperationCancelled(
+                            "Request cancelled by pipeline disconnection"
+                        )
+                    )
+
+    @pipeline_thread.runs_on_pipeline_thread
     def _handle_pipeline_event(self, event):
         if isinstance(event, pipeline_events_base.ResponseEvent):
             # match ResponseEvent events to the saved dictionary of RequestAndResponseOperation
@@ -740,6 +763,8 @@ class CoordinateRequestAndResponseStage(PipelineStage):
                 )
 
         else:
+            if isinstance(event, pipeline_events_base.DisconnectedEvent) and event.hard:
+                self._cancel_pending_responses(list(self.pending_responses.items()))
             self.send_event_up(event)
 
 
@@ -792,6 +817,8 @@ class OpTimeoutStage(PipelineStage):
 
             @pipeline_thread.invoke_on_pipeline_thread_nowait
             def on_timeout():
+                if op.completed or op.timeout_timer is None:
+                    return
                 this = self_weakref()
                 logger.info("{}({}): returning timeout error".format(this.name, op.name))
                 op.complete(
@@ -847,11 +874,48 @@ class RetryStage(PipelineStage):
         """
         Send all ops down and intercept their return to "watch for retry"
         """
-        if self._should_watch_for_retry(op):
+        if (isinstance(op, pipeline_ops_base.DisconnectOperation) and op.hard) or isinstance(
+            op, pipeline_ops_base.ShutdownPipelineOperation
+        ):
+            pending_retries = self._stop_pending_retries()
+
+            def on_stop_complete(op, error):
+                self._cancel_pending_retries(pending_retries)
+
+            op.add_callback(on_stop_complete)
+            self.send_op_down(op)
+
+        elif self._should_watch_for_retry(op):
             op.add_callback(self._do_retry_if_necessary)
             self.send_op_down(op)
         else:
             self.send_op_down(op)
+
+    @pipeline_thread.runs_on_pipeline_thread
+    def _stop_pending_retries(self):
+        pending_retries = self.ops_waiting_to_retry
+        self.ops_waiting_to_retry = []
+        for pending_op in pending_retries:
+            if pending_op.retry_timer:
+                pending_op.retry_timer.cancel()
+                pending_op.retry_timer = None
+        return pending_retries
+
+    @pipeline_thread.runs_on_pipeline_thread
+    def _cancel_pending_retries(self, pending_retries):
+        for pending_op in pending_retries:
+            if not pending_op.completed:
+                pending_op.complete(
+                    error=pipeline_exceptions.OperationCancelled(
+                        "Retry cancelled by pipeline disconnection"
+                    )
+                )
+
+    @pipeline_thread.runs_on_pipeline_thread
+    def _handle_pipeline_event(self, event):
+        self.send_event_up(event)
+        if isinstance(event, pipeline_events_base.DisconnectedEvent) and event.hard:
+            self._cancel_pending_retries(self._stop_pending_retries())
 
     @pipeline_thread.runs_on_pipeline_thread
     def _should_watch_for_retry(self, op):
@@ -886,6 +950,8 @@ class RetryStage(PipelineStage):
             @pipeline_thread.invoke_on_pipeline_thread_nowait
             def do_retry():
                 this = self_weakref()
+                if op.completed or op not in this.ops_waiting_to_retry:
+                    return
                 logger.debug("{}({}): retrying".format(this.name, op.name))
                 op.retry_timer.cancel()
                 op.retry_timer = None
@@ -903,14 +969,22 @@ class RetryStage(PipelineStage):
 
             # if we don't keep track of this op, it might get collected.
             op.halt_completion()
+            if self._clear_pending_retry not in op.callback_stack:
+                op.add_callback(self._clear_pending_retry)
             self.ops_waiting_to_retry.append(op)
             op.retry_timer = threading.Timer(self.retry_intervals[type(op)], do_retry)
             op.retry_timer.start()
 
         else:
-            if op.retry_timer:
-                op.retry_timer.cancel()
-                op.retry_timer = None
+            self._clear_pending_retry(op, error)
+
+    @pipeline_thread.runs_on_pipeline_thread
+    def _clear_pending_retry(self, op, error):
+        if op.retry_timer:
+            op.retry_timer.cancel()
+            op.retry_timer = None
+        if op in self.ops_waiting_to_retry:
+            self.ops_waiting_to_retry.remove(op)
 
 
 class ConnectionStateStage(PipelineStage):
@@ -933,6 +1007,8 @@ class ConnectionStateStage(PipelineStage):
         super().__init__()
         self.reconnect_timer = None
         self.waiting_ops = queue.Queue()
+        self._disconnecting_from_disconnected = False
+        self._shutdown_requested = False
 
         # NOTE: In this stage states are both checked, and changed, but there is no lock to protect
         # this state value, or the logic that surrounds it from multithreading. This is because due
@@ -945,7 +1021,16 @@ class ConnectionStateStage(PipelineStage):
 
         # If receiving an operation while the connection state is changing, wait for the
         # connection state to reach a stable state before continuing.
-        if self.nucleus.connection_state in self.intermediate_states:
+        if self._shutdown_requested and not isinstance(
+            op, pipeline_ops_base.ShutdownPipelineOperation
+        ):
+            op.complete(
+                error=pipeline_exceptions.PipelineNotRunning(
+                    "Cannot execute operation after pipeline shutdown"
+                )
+            )
+
+        elif self.nucleus.connection_state in self.intermediate_states:
             logger.debug(
                 "{}({}): State is {} - waiting for in-progress operation to finish".format(
                     self.name, op.name, self.nucleus.connection_state
@@ -994,14 +1079,32 @@ class ConnectionStateStage(PipelineStage):
                     )
                     self.nucleus.connection_state = ConnectionState.DISCONNECTING
                     self._add_connection_op_callback(op)
+                    if op.hard:
+                        self._cancel_waiting_operations(
+                            "Queued operation cancelled by hard disconnect"
+                        )
                     self.send_op_down(op)
                 elif self.nucleus.connection_state is ConnectionState.DISCONNECTED:
-                    logger.debug(
-                        "{}({}): State is already DISCONNECTED. Completing operation".format(
-                            self.name, op.name
+                    if op.hard:
+                        logger.debug(
+                            "{}({}): Already disconnected; sending hard disconnect to settle pending work".format(
+                                self.name, op.name
+                            )
                         )
-                    )
-                    op.complete()
+                        self._disconnecting_from_disconnected = True
+                        self.nucleus.connection_state = ConnectionState.DISCONNECTING
+                        self._add_connection_op_callback(op)
+                        self._cancel_waiting_operations(
+                            "Queued operation cancelled by hard disconnect"
+                        )
+                        self.send_op_down(op)
+                    else:
+                        logger.debug(
+                            "{}({}): State is already DISCONNECTED. Completing operation".format(
+                                self.name, op.name
+                            )
+                        )
+                        op.complete()
                 else:
                     # This should be impossible to reach. If the state were intermediate, it
                     # would have been added to the waiting ops queue above.
@@ -1043,21 +1146,34 @@ class ConnectionStateStage(PipelineStage):
 
             elif isinstance(op, pipeline_ops_base.ShutdownPipelineOperation):
                 self._clear_reconnect_timer()
-                # Cancel all pending ops so they don't hang
-                while not self.waiting_ops.empty():
-                    waiting_op = self.waiting_ops.get_nowait()
-                    cancel_error = pipeline_exceptions.OperationCancelled(
-                        "Operation waiting in ConnectionStateStage cancelled by shutdown"
+                self._shutdown_requested = True
+                self._cancel_waiting_operations(
+                    "Operation waiting in ConnectionStateStage cancelled by shutdown",
+                )
+
+                def on_shutdown_complete(op, error):
+                    self.nucleus.connection_state = ConnectionState.DISCONNECTED
+                    self._cancel_waiting_operations(
+                        "Operation waiting in ConnectionStateStage cancelled by shutdown",
                     )
-                    waiting_op.complete(error=cancel_error)
+
+                op.add_callback(on_shutdown_complete)
                 self.send_op_down(op)
 
             else:
                 self.send_op_down(op)
 
     @pipeline_thread.runs_on_pipeline_thread
-    def _handle_pipeline_event(self, event):
+    def _cancel_waiting_operations(self, message):
+        pending_ops = self.waiting_ops
+        self.waiting_ops = queue.Queue()
+        while not pending_ops.empty():
+            pending_op = pending_ops.get_nowait()
+            if not pending_op.completed:
+                pending_op.complete(error=pipeline_exceptions.OperationCancelled(message))
 
+    @pipeline_thread.runs_on_pipeline_thread
+    def _handle_pipeline_event(self, event):
         if isinstance(event, pipeline_events_base.ConnectedEvent):
             # First, clear the reconnect timer no matter what.
             # We are now connected, so any ongoing reconnect is unnecessary
@@ -1105,7 +1221,10 @@ class ConnectionStateStage(PipelineStage):
                 # as well.
                 self.nucleus.connection_state = ConnectionState.DISCONNECTED
 
-                if self.nucleus.pipeline_configuration.connection_retry:
+                if (
+                    self.nucleus.pipeline_configuration.connection_retry
+                    and not self._shutdown_requested
+                ):
                     # When we get disconnected, we try to reconnect as soon as we can. We set a
                     # timer here that will start the process in another thread because we don't
                     # want to hold up the event flow
@@ -1121,6 +1240,11 @@ class ConnectionStateStage(PipelineStage):
                             self.name, event.name
                         )
                     )
+                    if not self._shutdown_requested:
+                        event.hard = True
+                        self._cancel_waiting_operations(
+                            "Queued operation cancelled because connection recovery is disabled"
+                        )
 
             # EXPECTED DISCONNECTION (DisconnectOperation was previously issued)
             elif self.nucleus.connection_state is ConnectionState.DISCONNECTING:
@@ -1131,6 +1255,8 @@ class ConnectionStateStage(PipelineStage):
                     )
                 )
                 self.nucleus.connection_state = ConnectionState.DISCONNECTED
+                if self._disconnecting_from_disconnected:
+                    return
 
             # EXPECTED DISCONNECTION (Reauthorization process)
             elif self.nucleus.connection_state is ConnectionState.REAUTHORIZING:
@@ -1191,6 +1317,9 @@ class ConnectionStateStage(PipelineStage):
                 )
                 this.nucleus.connection_state = ConnectionState.DISCONNECTED
 
+            if isinstance(op, pipeline_ops_base.DisconnectOperation):
+                this._disconnecting_from_disconnected = False
+
             # Allow the next waiting op to proceed (if any)
             this._run_all_waiting_ops()
 
@@ -1198,7 +1327,6 @@ class ConnectionStateStage(PipelineStage):
 
     @pipeline_thread.runs_on_pipeline_thread
     def _run_all_waiting_ops(self):
-
         if not self.waiting_ops.empty():
             queuecopy = self.waiting_ops
             self.waiting_ops = queue.Queue()
@@ -1286,6 +1414,8 @@ class ConnectionStateStage(PipelineStage):
         @pipeline_thread.invoke_on_pipeline_thread_nowait
         def on_reconnect_timer_expired():
             this = self_weakref()
+            if this.reconnect_timer is not reconnect_timer or this._shutdown_requested:
+                return
             logger.debug(
                 "{}: Reconnect timer expired. State is {}.".format(
                     self.name, self.nucleus.connection_state
@@ -1328,8 +1458,9 @@ class ConnectionStateStage(PipelineStage):
                     )
                 )
 
-        self.reconnect_timer = threading.Timer(delay, on_reconnect_timer_expired)
-        self.reconnect_timer.start()
+        reconnect_timer = threading.Timer(delay, on_reconnect_timer_expired)
+        self.reconnect_timer = reconnect_timer
+        reconnect_timer.start()
 
     @pipeline_thread.runs_on_pipeline_thread
     def _clear_reconnect_timer(self):
