@@ -61,13 +61,6 @@ paho_connack_reason_name_to_error_type = {
     "Not authorized": exceptions.UnauthorizedError,
 }
 
-# Maps Paho's synthesized disconnect reason names to SDK exception types. MQTT 3.1.1 has no
-# server-to-client DISCONNECT packet or disconnect reason field.
-paho_disconnect_reason_name_to_error_type = {
-    "Unspecified error": exceptions.ConnectionDroppedError,
-    "Keep alive timeout": exceptions.ConnectionDroppedError,
-}
-
 # Maps Paho library error codes to SDK exception types.
 paho_error_code_to_error_type = {
     mqtt.MQTT_ERR_NOMEM: exceptions.ProtocolClientError,
@@ -96,17 +89,6 @@ def _create_error_from_paho_connack_reason(reason_code):
         return paho_connack_reason_name_to_error_type[paho_reason_name](paho_reason_name)
     else:
         return exceptions.ProtocolClientError("Unknown Paho CONNACK reason={}".format(reason_code))
-
-
-def _create_error_from_paho_disconnect_reason(reason_code):
-    """Translate Paho's synthesized disconnect ReasonCode into an SDK transport exception."""
-    paho_reason_name = str(reason_code)
-    if paho_reason_name in paho_disconnect_reason_name_to_error_type:
-        return paho_disconnect_reason_name_to_error_type[paho_reason_name](paho_reason_name)
-    else:
-        return exceptions.ProtocolClientError(
-            "Unknown Paho disconnect reason={}".format(reason_code)
-        )
 
 
 def _create_error_from_paho_error_code(error_code):
@@ -194,14 +176,11 @@ class ConnectionLifecycle(object):
         """
         with self._condition:
             if self._state is ConnectionState.WAITING_FOR_CONNACK:
-                # Paho 2.1 skips on_connect for an MQTT 3.1.1 protocol-version refusal
-                # when automatic reconnect is disabled. Its callback API v2 reports that
-                # case and an ordinary pre-CONNACK network loss identically, so this
-                # transport cannot preserve the protocol-specific classification here.
                 self._state = ConnectionState.FAILED
                 self._error = exceptions.ConnectionFailedError(
                     "Connection closed before MQTT CONNACK outcome"
                 )
+                self._error.__cause__ = cause
                 self._condition.notify_all()
                 return False
             elif self._state is ConnectionState.CONNACK_ACCEPTED:
@@ -389,7 +368,8 @@ class MQTTTransport(object):
                 connection_lifecycle.record_connack_accepted()
 
         def on_disconnect(client, userdata, disconnect_flags, reason_code, properties):
-            # Paho synthesizes this ReasonCode from its own disconnection error code.
+            # MQTT 3.1.1 has no server DISCONNECT reason. Keep Paho's synthesized
+            # reason for diagnostics; connection state determines the SDK error.
             logger.info(
                 "Paho reported network connection closure; synthesized ReasonCode={}".format(
                     reason_code
@@ -402,7 +382,7 @@ class MQTTTransport(object):
             cause = None
             if reason_code.is_failure:
                 logger.debug("".join(traceback.format_stack()))
-                cause = _create_error_from_paho_disconnect_reason(reason_code)
+                cause = exceptions.ConnectionDroppedError(str(reason_code))
 
             connection_lifecycle = this._connection_lifecycle
             if connection_lifecycle is None:

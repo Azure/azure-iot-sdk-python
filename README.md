@@ -39,7 +39,7 @@ Want to start off on the right foot? Be sure to learn about [**common pitfalls**
 
 *Features that are not planned may be prioritized in a future release, but are not currently planned
 
-These clients only support the **MQTT protocol**.
+These clients only support the **MQTT protocol** and require `paho-mqtt>=2.2.0,<3.0.0`.
 
 Device and module twin GET and reported-property PATCH requests use MQTT QoS 0. The SDK
 waits up to 60 seconds for the matching service response after sending a request. With

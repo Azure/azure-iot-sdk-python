@@ -89,15 +89,10 @@ paho_connack_reason_error_cases = [
     },
 ]
 
-paho_disconnect_reason_error_cases = [
-    {
-        "reason_code": failed_disconnect_reason_code,
-        "error": errors.ConnectionDroppedError,
-    },
-    {
-        "reason_code": keep_alive_disconnect_reason_code,
-        "error": errors.ConnectionDroppedError,
-    },
+paho_disconnect_failure_reasons = [
+    failed_disconnect_reason_code,
+    protocol_error_disconnect_reason_code,
+    keep_alive_disconnect_reason_code,
 ]
 
 
@@ -1089,7 +1084,7 @@ class TestConnect(object):
         assert mock_mqtt_client.disconnect.call_count == 1
         assert mock_mqtt_client.loop_stop.call_count == 2
 
-    @pytest.mark.it("Reports ConnectionFailedError when Paho hides a protocol-version refusal")
+    @pytest.mark.it("Keeps a protocol error diagnostic when no CONNACK callback was received")
     def test_protocol_version_refusal_without_connack_callback(
         self, mock_mqtt_client, transport, run_in_daemon_thread, poll_until
     ):
@@ -1098,33 +1093,34 @@ class TestConnect(object):
         connect_future = run_in_daemon_thread(transport.connect, fake_password)
         poll_until(lambda: mock_mqtt_client.loop_start.call_count == 1, timeout=1)
 
-        # Paho 2.1 skips on_connect for this refusal and collapses MQTT_ERR_PROTOCOL and
-        # MQTT_ERR_CONN_LOST to the same callback API v2 disconnect reason.
-        assert protocol_error_disconnect_reason_code == failed_disconnect_reason_code
+        # Paho can report a protocol-version refusal through on_disconnect alone.
         trigger_on_disconnect(mock_mqtt_client, reason_code=protocol_error_disconnect_reason_code)
 
         with pytest.raises(errors.ConnectionFailedError) as e_info:
             connect_future.result(timeout=1)
 
         assert type(e_info.value) is errors.ConnectionFailedError
+        assert str(e_info.value.__cause__) == str(protocol_error_disconnect_reason_code)
 
     @pytest.mark.it("Raises ConnectionDroppedError if the connection drops before connect returns")
+    @pytest.mark.parametrize("reason_code", paho_disconnect_failure_reasons, ids=str)
     def test_disconnect_after_connack_before_return_raises(
-        self, mocker, mock_mqtt_client, transport
+        self, mocker, mock_mqtt_client, transport, reason_code
     ):
         connection_dropped_handler = mocker.MagicMock()
         transport.on_mqtt_connection_dropped_handler = connection_dropped_handler
 
         def connect_then_disconnect():
             trigger_on_connect(mock_mqtt_client)
-            trigger_on_disconnect(mock_mqtt_client, reason_code=failed_disconnect_reason_code)
+            trigger_on_disconnect(mock_mqtt_client, reason_code=reason_code)
             return mqtt.MQTT_ERR_SUCCESS
 
         mock_mqtt_client.loop_start.side_effect = connect_then_disconnect
 
-        with pytest.raises(errors.ConnectionDroppedError):
+        with pytest.raises(errors.ConnectionDroppedError) as e_info:
             transport.connect(fake_password)
 
+        assert str(e_info.value) == str(reason_code)
         assert connection_dropped_handler.call_count == 0
         assert mock_mqtt_client.disconnect.call_count == 1
         assert mock_mqtt_client.loop_stop.call_count == 2
@@ -1828,28 +1824,22 @@ class TestConnectionDropped(object):
         assert transport._connection_lifecycle is lifecycle
         assert transport._connection_lifecycle._state is ConnectionState.DISCONNECTED
 
-    @pytest.mark.parametrize(
-        "error_case",
-        paho_disconnect_reason_error_cases,
-        ids=[
-            "{}->{}".format(case["reason_code"], case["error"].__name__)
-            for case in paho_disconnect_reason_error_cases
-        ],
-    )
+    @pytest.mark.parametrize("reason_code", paho_disconnect_failure_reasons, ids=str)
     @pytest.mark.it("Triggers on_mqtt_connection_dropped_handler with a ConnectionDroppedError")
     def test_connection_dropped_handler_receives_failure(
-        self, mocker, mock_mqtt_client, transport, error_case
+        self, mocker, mock_mqtt_client, transport, reason_code
     ):
         connection_dropped_handler = mocker.MagicMock()
         transport.on_mqtt_connection_dropped_handler = connection_dropped_handler
 
         transport.connect(fake_password)
 
-        trigger_on_disconnect(mock_mqtt_client, reason_code=error_case["reason_code"])
+        trigger_on_disconnect(mock_mqtt_client, reason_code=reason_code)
 
         assert connection_dropped_handler.call_count == 1
-        assert isinstance(connection_dropped_handler.call_args.args[0], error_case["error"])
-        assert str(connection_dropped_handler.call_args.args[0]) == str(error_case["reason_code"])
+        cause = connection_dropped_handler.call_args.args[0]
+        assert isinstance(cause, errors.ConnectionDroppedError)
+        assert str(cause) == str(reason_code)
 
     @pytest.mark.it(
         "Reports connection loss before delivering non-resumable operation cancellations"
