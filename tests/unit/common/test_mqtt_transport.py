@@ -540,6 +540,42 @@ class TestShutdown(object):
         assert mock_mqtt_client.loop_stop.call_count == 1
         assert mock_mqtt_client.loop_stop.call_args == mocker.call()
 
+    @pytest.mark.it("Rejects new work before calling Paho once the transport has shut down")
+    @pytest.mark.parametrize(
+        "method, args",
+        [
+            ("connect", (fake_password,)),
+            ("subscribe", (fake_topic,)),
+            ("unsubscribe", (fake_topic,)),
+            ("publish", (fake_topic, fake_payload)),
+        ],
+    )
+    def test_rejects_new_work(self, mock_mqtt_client, transport, method, args):
+        transport.shutdown()
+        mock_mqtt_client.reset_mock()
+
+        with pytest.raises(errors.NoConnectionError, match="shut down"):
+            getattr(transport, method)(*args)
+
+        assert mock_mqtt_client.method_calls == []
+
+    @pytest.mark.it("Stops admitting operations before Paho teardown, even if it fails")
+    def test_rejects_work_during_failed_shutdown(
+        self, mock_mqtt_client, transport, arbitrary_exception
+    ):
+        def fail_disconnect():
+            with pytest.raises(errors.NoConnectionError):
+                transport.publish(fake_topic, fake_payload)
+            raise arbitrary_exception
+
+        mock_mqtt_client.disconnect.side_effect = fail_disconnect
+        with pytest.raises(type(arbitrary_exception)):
+            transport.shutdown()
+
+        with pytest.raises(errors.NoConnectionError):
+            transport.publish(fake_topic, fake_payload)
+        mock_mqtt_client.publish.assert_not_called()
+
     @pytest.mark.it("Serializes shutdown behind an in-progress connect")
     def test_serializes_behind_connect(
         self, mock_mqtt_client, transport, run_in_daemon_thread, poll_until
@@ -1741,6 +1777,53 @@ class TestConnectionClosureOperationCleanup(object):
         assert callback.call_count == 1
         assert callback.call_args == mocker.call(cancelled=True)
         assert transport._op_manager._pending_operations == {}
+
+    @pytest.mark.it("Cancels a late registration even if Paho could resume the operation")
+    @pytest.mark.parametrize("stop", ["abort_pending_operations", "shutdown"])
+    @pytest.mark.parametrize(
+        "method, args",
+        [
+            ("subscribe", (fake_topic,)),
+            ("unsubscribe", (fake_topic,)),
+            ("publish", (fake_topic, fake_payload, 0)),
+            ("publish", (fake_topic, fake_payload, 1)),
+            ("publish", (fake_topic, fake_payload, 2)),
+        ],
+        ids=["SUBSCRIBE", "UNSUBSCRIBE", "QoS 0 PUBLISH", "QoS 1 PUBLISH", "QoS 2 PUBLISH"],
+    )
+    def test_full_cancellation_before_registration(
+        self, mocker, transport, run_in_daemon_thread, stop, method, args
+    ):
+        transport.connect(fake_password)
+        manager = transport._op_manager
+        register = manager.register_operation
+        accepted = threading.Event()
+        resume = threading.Event()
+        callback = CancellationCallbackLockProbe(manager._lock)
+
+        def delayed_register(**kwargs):
+            accepted.set()
+            assert resume.wait(timeout=2)
+            register(**kwargs)
+
+        mocker.patch.object(manager, "register_operation", side_effect=delayed_register)
+        future = run_in_daemon_thread(getattr(transport, method), *args, callback=callback)
+        try:
+            assert accepted.wait(timeout=2)
+            getattr(transport, stop)()
+            if stop == "shutdown":
+                manager.complete_operation(fake_mid)
+                assert manager._unknown_operation_completions == {}
+        finally:
+            resume.set()
+        future.result(timeout=2)
+
+        assert manager._pending_operations == {}
+        manager.complete_operation(fake_mid)
+        assert manager._unknown_operation_completions == {}
+        assert callback.call_count == 1
+        assert callback.cancelled is True
+        assert callback.lock_was_held is False
 
     @pytest.mark.it(
         "Honors acknowledgment received before closure even if registration occurs later"
@@ -3271,6 +3354,31 @@ class TestOperationManager(object):
 
 @pytest.mark.describe("OperationManager - .operation_context()")
 class TestOperationManagerOperationContext(object):
+    @pytest.mark.it("An aborted registration cannot steal a reused MID or its early completion")
+    @pytest.mark.parametrize("early_completion", [False, True])
+    def test_stale_registration_after_full_cancellation(self, mocker, early_completion):
+        manager = OperationManager()
+        old_callback = mocker.MagicMock()
+        new_callback = mocker.MagicMock()
+
+        with manager.operation_context():
+            manager.complete_all_tracked_operations_as_cancelled()
+            if early_completion:
+                manager.complete_operation(fake_mid)
+            else:
+                register_publish(manager, fake_mid, new_callback)
+
+            manager.register_operation(fake_mid, old_callback, OperationType.PUBLISH_QOS_1)
+            if early_completion:
+                register_publish(manager, fake_mid, new_callback)
+            else:
+                manager.complete_operation(fake_mid)
+
+        old_callback.assert_called_once_with(cancelled=True)
+        new_callback.assert_called_once_with()
+        assert manager._pending_operations == {}
+        assert manager._unknown_operation_completions == {}
+
     @pytest.mark.it("Claims an early completion when a cancelled MID is reused")
     def test_claims_early_completion_for_reused_mid(self, mocker):
         manager = OperationManager()

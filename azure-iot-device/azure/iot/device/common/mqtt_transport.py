@@ -596,11 +596,11 @@ class MQTTTransport(object):
 
     @serialize_connection_lifecycle
     def shutdown(self):
-        """Shut down the transport. This is (currently) irreversible."""
-        # Remove the disconnect handler from Paho. We don't want to trigger any events in response
-        # to the shutdown and confuse the higher level layers of code. Just end it.
-        self._mqtt_client.on_disconnect = None
+        """Permanently stop accepting work and cancel outstanding SDK operations."""
+        self._op_manager.begin_shutdown()
         try:
+            # Shutdown must not report an unexpected connection drop.
+            self._mqtt_client.on_disconnect = None
             self._disconnect_and_stop_network_loop()
         finally:
             self._connection_lifecycle = None
@@ -625,19 +625,22 @@ class MQTTTransport(object):
         :raises: ConnectionTimeoutError if MQTT CONNACK was not received before timeout.
         :raises: ConnectionDroppedError if connection is dropped during execution.
         :raises: UnauthorizedError if there is an error authenticating.
-        :raises: NoConnectionError in certain failure scenarios where a connection could not be established
+        :raises: NoConnectionError if the transport has shut down or Paho reports no connection.
         :raises: ProtocolClientError if there is some other client error.
         :raises: TlsExchangeAuthError if there a failure with TLS certificate exchange
         :raises: ProtocolProxyError if there is a proxy-specific error
         """
         logger.debug("connecting to MQTT Server")
 
+        connection_lifecycle = self._connection_lifecycle
+        if connection_lifecycle is None:
+            raise exceptions.NoConnectionError("MQTT transport has been shut down")
+
         # An unexpected disconnect callback can run just before Paho's network thread exits.
         # loop_stop() blocks until that prior thread exits; before the first connect, its
         # no-thread result is harmless.
         self._mqtt_client.loop_stop()
 
-        connection_lifecycle = self._connection_lifecycle
         connection_lifecycle.begin_connect()
 
         self._mqtt_client.username_pw_set(username=self._username, password=password)
@@ -755,8 +758,9 @@ class MQTTTransport(object):
     def abort_pending_operations(self):
         """Complete tracked SDK operations as cancelled without changing the MQTT session.
 
-        This abandons local completion tracking, not delivery. Paho retains accepted QoS 1 and
-        QoS 2 messages, which may still take effect or complete after a later connection.
+        This abandons local completion tracking, including submissions still awaiting a MID,
+        not delivery. Paho retains accepted QoS 1 and QoS 2 messages, which may still take
+        effect or complete after a later connection. New operations are still allowed.
         """
         self._op_manager.complete_all_tracked_operations_as_cancelled()
 
@@ -773,7 +777,7 @@ class MQTTTransport(object):
         :raises: ValueError if topic is None or has zero string length.
         :raises: ConnectionDroppedError if connection is dropped during execution.
         :raises: ProtocolClientError if there is some other client error.
-        :raises: NoConnectionError if the client is not connected.
+        :raises: NoConnectionError if the client is not connected or shutdown has begun.
         """
         logger.info(
             "sending MQTT SUBSCRIBE for Topic Filter {} with requested maximum QoS {}".format(
@@ -805,7 +809,7 @@ class MQTTTransport(object):
         :raises: ValueError if topic is None or has zero string length.
         :raises: ConnectionDroppedError if connection is dropped during execution.
         :raises: ProtocolClientError if there is some other client error.
-        :raises: NoConnectionError if the client isn't actually connected.
+        :raises: NoConnectionError if the client is not connected or shutdown has begun.
         """
         logger.info("sending MQTT UNSUBSCRIBE for Topic Filter {}".format(topic))
         try:
@@ -842,7 +846,8 @@ class MQTTTransport(object):
         :raises: TypeError if payload is not a valid type
         :raises: ConnectionDroppedError if connection is dropped during execution.
         :raises: ProtocolClientError if there is some other client error.
-        :raises: NoConnectionError if a QoS 0 message is published while the client is not connected.
+        :raises: NoConnectionError if the transport has shut down or a QoS 0 message is
+            published while the client is not connected.
         """
         logger.info("sending MQTT PUBLISH on Topic Name {} with QoS {}".format(topic, qos))
         try:
@@ -918,6 +923,13 @@ class OperationManager(object):
         self._cancelled_mid_completion_deferral_count = 0
         self._thread_state = threading.local()
         self._connection_generation = 0
+        self._last_full_cancellation_generation = 0
+        self._shutdown = False
+
+    def begin_shutdown(self):
+        """Permanently stop new submissions before the transport stops the network loop."""
+        with self._lock:
+            self._shutdown = True
 
     @contextlib.contextmanager
     def operation_context(self):
@@ -939,9 +951,13 @@ class OperationManager(object):
         count to decide whether a submission might claim the completion. It needs no context of
         its own: opening one solely for completion would incorrectly count the callback as
         another submission, rather than protect those state updates.
+
+        :raises NoConnectionError: If transport shutdown has begun.
         """
         previous_generation = getattr(self._thread_state, "operation_generation", None)
         with self._lock:
+            if self._shutdown:
+                raise exceptions.NoConnectionError("MQTT transport has been shut down")
             self._cancelled_mid_completion_deferral_count += 1
             self._thread_state.operation_generation = self._connection_generation
         try:
@@ -986,8 +1002,8 @@ class OperationManager(object):
     def register_operation(self, mid, callback, operation_type):
         """Register a pending operation under its Paho MID.
 
-        If a completion has already been recorded for the MID, the callback will be invoked.
-        Otherwise, the callback will be invoked when the completion is received.
+        A full cancellation invalidates every earlier submission. A recoverable disconnect
+        preserves resumable publishes and completions already received before registration.
 
         :raises RuntimeError: If this thread has no active operation context for this manager.
         """
@@ -999,32 +1015,26 @@ class OperationManager(object):
         cancelled_operations = []
 
         with self._lock:
-            # If Paho reuses a cancelled MID without completing its previous operation, its next
-            # completion belongs to the newly registered operation.
-            self._cancelled_operation_mids.discard(mid)
-
-            # Paho can invoke the response callback before its API call returns the MID,
-            # thus, the operation might have already completed.
-            if mid in self._unknown_operation_completions:
-
-                # Claim the unknown completion now that its operation has been established.
-                completion_error = self._unknown_operation_completions.pop(mid)
-
-                # Since a completion was already recorded, indicate callback should be invoked.
-                invoke_callback = True
-
-            elif (
-                operation_type not in (OperationType.PUBLISH_QOS_1, OperationType.PUBLISH_QOS_2)
-                and self._thread_state.operation_generation != self._connection_generation
+            generation = self._thread_state.operation_generation
+            if generation < self._last_full_cancellation_generation or (
+                generation != self._connection_generation
+                and operation_type not in (OperationType.PUBLISH_QOS_1, OperationType.PUBLISH_QOS_2)
+                and mid not in self._unknown_operation_completions
             ):
-                self._cancelled_operation_mids.add(mid)
+                # A newer submission may already own this MID or its early completion.
+                if mid not in self._pending_operations:
+                    self._cancelled_operation_mids.add(mid)
                 cancelled_operations.append((mid, PendingOperation(operation_type, callback)))
-
             else:
-                self._pending_operations[mid] = PendingOperation(
-                    operation_type=operation_type, callback=callback
-                )
-                logger.debug("Waiting for response on Paho MID {}".format(mid))
+                self._cancelled_operation_mids.discard(mid)
+                if mid in self._unknown_operation_completions:
+                    completion_error = self._unknown_operation_completions.pop(mid)
+                    invoke_callback = True
+                else:
+                    self._pending_operations[mid] = PendingOperation(
+                        operation_type=operation_type, callback=callback
+                    )
+                    logger.debug("Waiting for response on Paho MID {}".format(mid))
 
         # Invoke the callback only after releasing the lock.
         if cancelled_operations:
@@ -1052,7 +1062,7 @@ class OperationManager(object):
     def complete_operation(self, mid, error=None):
         """Complete an operation by Paho MID and invoke its callback (if any was set).
 
-        If the MID is unknown, retain its completion in case its operation is registered later.
+        Until shutdown, retain unknown completions in case their operations are registered later.
         """
         callback = None
         invoke_callback = False
@@ -1078,7 +1088,9 @@ class OperationManager(object):
 
                 # Since the operation is complete, indicate the callback should be invoked.
                 invoke_callback = True
-            # Otherwise, store the mid as an unknown response
+            elif self._shutdown:
+                logger.debug("Discarding untracked Paho MID {} during shutdown".format(mid))
+
             else:
                 logger.debug("Completion received for unknown Paho MID {}; retaining".format(mid))
                 self._unknown_operation_completions[mid] = error
@@ -1127,6 +1139,7 @@ class OperationManager(object):
     def complete_all_tracked_operations_as_cancelled(self):
         """Complete all tracked SDK operations as cancelled and clear unknown completions.
 
+        Submissions started before this call are cancelled even if registered later.
         This manager owns only local completion tracking: pending callbacks are invoked with
         ``cancelled=True``. Their MIDs remain as tombstones so later Paho completions can be
         discarded. Paho owns MQTT protocol state for accepted operations, including QoS 1 and
@@ -1135,6 +1148,9 @@ class OperationManager(object):
         """
         logger.debug("Completing all tracked operations as cancelled")
         with self._lock:
+            # Include submissions accepted by Paho but not yet registered, even at QoS 1/2.
+            self._connection_generation += 1
+            self._last_full_cancellation_generation = self._connection_generation
             # Preserve callbacks for invocation after releasing the lock.
             pending_ops = list(self._pending_operations.items())
             self._cancelled_operation_mids.update(self._pending_operations)
