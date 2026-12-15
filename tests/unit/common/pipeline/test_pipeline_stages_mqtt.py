@@ -743,11 +743,13 @@ class TestMQTTTransportStageRunOpCalledWithMQTTPublishOperation(
         )
 
     @pytest.mark.it("Performs an MQTT publish via the MQTTTransport")
-    def test_mqtt_publish(self, mocker, stage, op):
+    @pytest.mark.parametrize("qos", [0, 1])
+    def test_mqtt_publish(self, mocker, stage, op, qos):
+        op.qos = qos
         stage.run_op(op)
         assert stage.transport.publish.call_count == 1
         assert stage.transport.publish.call_args == mocker.call(
-            topic=op.topic, payload=op.payload, callback=mocker.ANY
+            topic=op.topic, payload=op.payload, qos=qos, callback=mocker.ANY
         )
 
     @pytest.mark.it(

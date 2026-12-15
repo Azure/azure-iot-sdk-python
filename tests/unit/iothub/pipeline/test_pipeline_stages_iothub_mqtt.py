@@ -393,6 +393,7 @@ class TestIoTHubMQTTTranslationStageRunOpWithSendD2CMessageOperation(
         assert isinstance(new_op, pipeline_ops_mqtt.MQTTPublishOperation)
         assert new_op.topic == mock_mqtt_topic.encode_message_properties_in_topic.return_value
         assert new_op.payload == op.message.data
+        assert new_op.qos == 1
 
     @pytest.mark.it("Completes the original op upon completion of the new MQTTPublishOperation")
     def test_complete_resulting_op(self, stage, op, op_error):
@@ -452,6 +453,7 @@ class TestIoTHubMQTTTranslationStageRunOpWithSendOutputMessageOperation(
         assert isinstance(new_op, pipeline_ops_mqtt.MQTTPublishOperation)
         assert new_op.topic == mock_mqtt_topic.encode_message_properties_in_topic.return_value
         assert new_op.payload == op.message.data
+        assert new_op.qos == 1
 
     @pytest.mark.it("Completes the original op upon completion of the new MQTTPublishOperation")
     def test_complete_resulting_op(self, stage, op, op_error):
@@ -515,6 +517,7 @@ class TestIoTHubMQTTTranslationStageWithSendMethodResponseOperation(
         assert isinstance(new_op, pipeline_ops_mqtt.MQTTPublishOperation)
         assert new_op.topic == mock_mqtt_topic.get_method_topic_for_publish.return_value
         assert new_op.payload == expected_string
+        assert new_op.qos == 1
 
     @pytest.mark.it("Completes the original op upon completion of the new MQTTPublishOperation")
     def test_complete_resulting_op(self, stage, op, op_error):
@@ -678,6 +681,7 @@ class TestIoTHubMQTTTranslationStageWithRequestOperation(
         assert isinstance(new_op, pipeline_ops_mqtt.MQTTPublishOperation)
         assert new_op.topic == mock_mqtt_topic.get_twin_topic_for_publish.return_value
         assert new_op.payload == op.request_body
+        assert new_op.qos == 0
 
     @pytest.mark.it("Completes the original op upon completion of the new MQTTPublishOperation")
     def test_complete_resulting_op(self, stage, op, op_error):

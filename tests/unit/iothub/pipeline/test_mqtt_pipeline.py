@@ -6,15 +6,20 @@
 
 import pytest
 import logging
+import threading
+from azure.iot.device.common import transport_exceptions
 from azure.iot.device.common.pipeline import (
     pipeline_stages_base,
     pipeline_stages_mqtt,
     pipeline_ops_base,
     pipeline_exceptions,
     pipeline_nucleus,
+    pipeline_thread,
 )
+from azure.iot.device.iothub.models import Message
 from azure.iot.device.iothub.pipeline import (
     config,
+    constant,
     pipeline_stages_iothub,
     pipeline_stages_iothub_mqtt,
     pipeline_ops_iothub,
@@ -674,6 +679,264 @@ class TestMQTTPipelinePatchTwinReportedProperties(object):
         assert cb.call_args == mocker.call(error=arbitrary_exception)
 
 
+@pytest.mark.describe("MQTTPipeline - Twin delivery across the MQTT pipeline")
+class TestTwinDelivery:
+    @pytest.fixture
+    def timers(self, mocker):
+        return mocker.patch.object(threading.Timer, "start", autospec=True)
+
+    @pytest.fixture
+    def connected(self, mocker, timers):
+        mocker.patch.object(pipeline_thread, "invoke_on_callback_thread_nowait", lambda fn: fn)
+        pipeline = MQTTPipeline(
+            config.IoTHubPipelineConfig(
+                device_id="my_device", hostname="my.host.name", x509=mocker.Mock()
+            )
+        )
+        pipeline.connect(callback=mocker.Mock())
+        return pipeline
+
+    @pytest.fixture
+    def ready(self, connected, mock_transport, mocker):
+        connected.enable_feature(constant.TWIN, callback=mocker.Mock())
+        mock_transport.return_value.subscribe.call_args.kwargs["callback"]()
+        return connected
+
+    @pytest.mark.parametrize("method", ["GET", "PATCH"])
+    def test_waits_for_matching_service_response(
+        self, ready, mock_transport, mocker, timers, method
+    ):
+        transport = mock_transport.return_value
+        completed = mocker.Mock()
+        if method == "GET":
+            ready.get_twin(callback=completed)
+        else:
+            ready.patch_twin_reported_properties({"value": 1}, callback=completed)
+        publish = transport.publish.call_args.kwargs
+        assert publish["qos"] == 0
+        assert publish["topic"].startswith("$iothub/twin/" + method + "/")
+        rid = publish["topic"].split("?$rid=")[1]
+
+        publish["callback"]()
+        deadline = timers.call_args.args[0]
+        assert deadline.interval == 60
+        transport.on_mqtt_message_received_handler("$iothub/twin/res/200/?$rid=other", b"{}")
+        completed.assert_not_called()
+
+        if method == "GET":
+            transport.on_mqtt_message_received_handler("$iothub/twin/res/200/?$rid=" + rid, b"{}")
+            completed.assert_called_once_with(twin={})
+        else:
+            transport.on_mqtt_message_received_handler("$iothub/twin/res/204/?$rid=" + rid, b"")
+            completed.assert_called_once_with(error=None)
+        assert deadline.finished.is_set()
+        deadline.function()
+        completed.assert_called_once()
+
+    def test_missing_reply_fails_once_without_replaying_patch(
+        self, ready, mock_transport, mocker, timers
+    ):
+        transport = mock_transport.return_value
+        completed = mocker.Mock()
+        ready.patch_twin_reported_properties({"value": 1}, callback=completed)
+        publish = transport.publish.call_args.kwargs
+        publish["callback"]()
+        deadline = timers.call_args.args[0]
+        deadline.function()
+
+        assert isinstance(completed.call_args.kwargs["error"], pipeline_exceptions.OperationTimeout)
+        rid = publish["topic"].split("?$rid=")[1]
+        transport.on_mqtt_message_received_handler("$iothub/twin/res/204/?$rid=" + rid, b"")
+        completed.assert_called_once()
+        transport.publish.assert_called_once()
+
+    @pytest.mark.parametrize("sent", [True, False])
+    def test_loss_after_submission_does_not_replay_patch(
+        self, ready, mock_transport, mocker, timers, sent
+    ):
+        transport = mock_transport.return_value
+        completed = mocker.Mock()
+        ready.patch_twin_reported_properties({"value": 1}, callback=completed)
+        publish = transport.publish.call_args.kwargs
+        if sent:
+            publish["callback"]()
+            deadline = timers.call_args.args[0]
+        transport.on_mqtt_connection_dropped_handler(transport_exceptions.ConnectionDroppedError())
+        assert isinstance(
+            completed.call_args.kwargs["error"], transport_exceptions.ConnectionDroppedError
+        )
+        if sent:
+            assert deadline.finished.is_set()
+            deadline.function()
+        else:
+            publish["callback"](cancelled=True)
+        timers.call_args.args[0].function()  # Reconnect
+        assert ready.connected
+        completed.assert_called_once()
+        transport.publish.assert_called_once()
+
+    @pytest.mark.parametrize("cancel_first", [True, False])
+    def test_reconnect_replaces_interrupted_subscription_before_first_patch(
+        self, connected, mock_transport, mocker, timers, fake_pipeline_thread_queue, cancel_first
+    ):
+        transport = mock_transport.return_value
+        completed = mocker.Mock()
+
+        def on_enabled(error):
+            assert error is None
+            connected.patch_twin_reported_properties({"value": 1}, callback=completed)
+
+        connected.enable_feature(constant.TWIN, callback=on_enabled)
+        old_subscribe = transport.subscribe.call_args.kwargs["callback"]
+        if cancel_first:
+            old_subscribe(cancelled=True)
+        transport.on_mqtt_connection_dropped_handler(transport_exceptions.ConnectionDroppedError())
+        if not cancel_first:
+            old_subscribe(cancelled=True)
+        fake_pipeline_thread_queue.run_all()
+        assert not connected.feature_enabled[constant.TWIN]
+        transport.publish.assert_not_called()
+
+        timers.call_args.args[0].function()  # Reconnect
+        assert transport.subscribe.call_count == 2
+        old_subscribe()
+        transport.publish.assert_not_called()
+        transport.subscribe.call_args.kwargs["callback"]()
+        transport.publish.assert_called_once()
+        publish = transport.publish.call_args.kwargs
+        rid = publish["topic"].split("?$rid=")[1]
+        transport.on_mqtt_message_received_handler("$iothub/twin/res/204/?$rid=" + rid, b"")
+        publish["callback"]()
+        completed.assert_called_once_with(error=None)
+
+    def test_interrupted_subscription_waits_through_transient_but_not_permanent_failure(
+        self, connected, mock_transport, mocker, timers
+    ):
+        transport = mock_transport.return_value
+        completed = mocker.Mock()
+        connected.enable_feature(constant.TWIN, callback=completed)
+        transport.on_mqtt_connection_dropped_handler(transport_exceptions.ConnectionDroppedError())
+
+        transport.connect.side_effect = transport_exceptions.ConnectionFailedError()
+        timers.call_args.args[0].function()
+        completed.assert_not_called()
+        error = transport_exceptions.UnauthorizedError()
+        transport.connect.side_effect = error
+        timers.call_args.args[0].function()
+        completed.assert_called_once_with(error=error)
+        transport.subscribe.assert_called_once()
+        transport.publish.assert_not_called()
+
+    def test_patch_started_during_reauthorization_waits_for_the_new_subscription(
+        self, ready, mock_transport, mocker, fake_pipeline_thread_queue
+    ):
+        transport = mock_transport.return_value
+        completed = mocker.Mock()
+        ready.reauthorize_connection(callback=mocker.Mock())
+        ready.patch_twin_reported_properties({"value": 1}, callback=completed)
+        fake_pipeline_thread_queue.run_all()
+
+        completed.assert_not_called()
+        transport.publish.assert_not_called()
+        assert transport.subscribe.call_count == 2
+        transport.subscribe.call_args.kwargs["callback"]()
+        transport.publish.assert_called_once()
+        publish = transport.publish.call_args.kwargs
+        rid = publish["topic"].split("?$rid=")[1]
+        publish["callback"]()
+        transport.on_mqtt_message_received_handler("$iothub/twin/res/204/?$rid=" + rid, b"")
+        completed.assert_called_once_with(error=None)
+
+    @pytest.mark.parametrize("reason", ["rejected", "retry disabled", "shutdown"])
+    def test_terminal_subscription_failure_does_not_publish(
+        self, connected, mock_transport, mocker, timers, reason
+    ):
+        transport = mock_transport.return_value
+        completed = mocker.Mock()
+        connected.pipeline_configuration.connection_retry = reason != "retry disabled"
+        connected.get_twin(callback=completed)
+        subscribe = transport.subscribe.call_args.kwargs["callback"]
+        if reason == "rejected":
+            subscribe(error=transport_exceptions.ProtocolClientError())
+            expected = transport_exceptions.ProtocolClientError
+        else:
+            transport.on_mqtt_connection_dropped_handler(
+                transport_exceptions.ConnectionDroppedError()
+            )
+            subscribe(cancelled=True)
+            if reason == "shutdown":
+                reconnect = timers.call_args.args[0]
+                connected.shutdown(callback=mocker.Mock())
+                reconnect.function()
+            expected = pipeline_exceptions.OperationCancelled
+
+        assert isinstance(completed.call_args.kwargs["error"], expected)
+        completed.assert_called_once()
+        assert not connected.feature_enabled[constant.TWIN]
+        transport.subscribe.assert_called_once()
+        transport.publish.assert_not_called()
+
+    @pytest.mark.parametrize("stop", ["disconnect", "shutdown"])
+    def test_explicit_stop_cancels_response_wait(
+        self, ready, mock_transport, mocker, timers, fake_pipeline_thread_queue, stop
+    ):
+        completed = mocker.Mock()
+        ready.get_twin(callback=completed)
+        mock_transport.return_value.publish.call_args.kwargs["callback"]()
+        deadline = timers.call_args.args[0]
+        getattr(ready, stop)(callback=mocker.Mock())
+        fake_pipeline_thread_queue.run_all()
+
+        assert isinstance(
+            completed.call_args.kwargs["error"], pipeline_exceptions.OperationCancelled
+        )
+        assert deadline.finished.is_set()
+        deadline.function()
+        completed.assert_called_once()
+
+    def test_refresh_waits_for_response_subscription_and_does_not_loop_on_timeout(
+        self, connected, mock_transport, mocker, timers
+    ):
+        transport = mock_transport.return_value
+        connected.enable_feature(constant.TWIN_PATCHES, callback=mocker.Mock())
+        transport.subscribe.call_args.kwargs["callback"]()
+        transport.on_mqtt_connection_dropped_handler(transport_exceptions.ConnectionDroppedError())
+        timers.call_args.args[0].function()
+
+        assert transport.subscribe.call_args.kwargs["topic"] == "$iothub/twin/res/#"
+        transport.publish.assert_not_called()
+        transport.subscribe.call_args.kwargs["callback"]()
+        publish = transport.publish.call_args.kwargs
+        assert publish["topic"].startswith("$iothub/twin/GET/")
+        assert publish["qos"] == 0
+        publish["callback"]()
+        timers.call_args.args[0].function()
+        transport.publish.assert_called_once()
+
+    @pytest.mark.parametrize("interest", ["none", "rejected", "disabled"])
+    def test_telemetry_reconnect_does_not_activate_twins(
+        self, connected, mock_transport, mocker, timers, interest
+    ):
+        transport = mock_transport.return_value
+        if interest != "none":
+            connected.enable_feature(constant.TWIN_PATCHES, callback=mocker.Mock())
+            subscribe = transport.subscribe.call_args.kwargs["callback"]
+            if interest == "rejected":
+                subscribe(error=transport_exceptions.ProtocolClientError())
+            else:
+                subscribe()
+                connected.disable_feature(constant.TWIN_PATCHES, callback=mocker.Mock())
+                transport.unsubscribe.call_args.kwargs["callback"]()
+            transport.subscribe.reset_mock()
+
+        transport.on_mqtt_connection_dropped_handler(transport_exceptions.ConnectionDroppedError())
+        timers.call_args.args[0].function()
+        connected.send_message(Message("hello"), callback=mocker.Mock())
+        transport.subscribe.assert_not_called()
+        transport.publish.assert_called_once()
+        assert transport.publish.call_args.kwargs["qos"] == 1
+
+
 @pytest.mark.describe("MQTTPipeline - .enable_feature()")
 class TestMQTTPipelineEnableFeature(object):
     @pytest.mark.it(
@@ -1130,7 +1393,6 @@ class TestMQTTPipelinePROPERTYConnected(object):
     @pytest.mark.it("Reflects the value of the PipelineNucleus attribute of the same name")
     def test_reflects_pipeline_attribute(self, pipeline, pipeline_connected_mock):
         # Need to set indirectly via mock due to nucleus attribute being read-only
-        type(pipeline._nucleus).connected = pipeline_connected_mock
         pipeline_connected_mock.return_value = True
         assert pipeline._nucleus.connected
         assert pipeline.connected

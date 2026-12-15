@@ -78,13 +78,14 @@ class DisconnectedEvent(PipelineEvent):
     A PipelineEvent object indicating a connection has been dropped.
 
     Connection policy sets hard when an unexpected loss ends pending pipeline work instead of
-    continuing recovery. Explicit disconnect and shutdown operations carry their own cleanup
-    policy. This flag does not describe a protocol packet or reset protocol session state.
+    continuing recovery. The requested flag identifies explicit disconnect and shutdown
+    operations, which carry their own cleanup policy.
     """
 
     def __init__(self, hard=False):
         super().__init__()
         self.hard = hard
+        self.requested = False
 
 
 class NewSasTokenRequiredEvent(PipelineEvent):

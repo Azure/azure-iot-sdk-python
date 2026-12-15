@@ -76,8 +76,9 @@ def pipeline_connected_mock(mocker):
     This has to be it's own fixture, because due to how PropertyMocks work, you can't access them
     on an instance of an object like you can, say, the mocked settings on a PipelineConfiguration
     """
-    p = mocker.PropertyMock()
-    return p
+    return mocker.patch.object(
+        pipeline_nucleus.PipelineNucleus, "connected", new_callable=mocker.PropertyMock
+    )
 
 
 @pytest.fixture
@@ -99,7 +100,6 @@ def nucleus(mocker, pipeline_connected_mock):
         return nucleus.connection_state is pipeline_nucleus.ConnectionState.CONNECTED
 
     pipeline_connected_mock.side_effect = dynamic_return
-    type(nucleus).connected = pipeline_connected_mock
 
     return nucleus
 

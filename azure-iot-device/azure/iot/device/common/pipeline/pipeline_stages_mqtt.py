@@ -232,18 +232,16 @@ class MQTTTransportStage(PipelineStage):
                 if cancelled:
                     op.complete(
                         error=pipeline_exceptions.OperationCancelled(
-                            "Operation cancelled before PUBACK received"
+                            "Operation cancelled before MQTT publish completed"
                         )
                     )
                 else:
-                    logger.debug(
-                        "{}({}): PUBACK received. completing op.".format(self.name, op.name)
-                    )
+                    logger.debug("{}({}): MQTT publish completed".format(self.name, op.name))
                     op.complete()
 
             try:
                 self.transport.publish(
-                    topic=op.topic, payload=op.payload, callback=on_publish_complete
+                    topic=op.topic, payload=op.payload, qos=op.qos, callback=on_publish_complete
                 )
             except Exception as e:
                 op.complete(error=e)
