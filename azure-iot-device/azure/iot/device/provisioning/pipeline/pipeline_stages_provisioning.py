@@ -4,7 +4,12 @@
 # license information.
 # --------------------------------------------------------------------------
 
-from azure.iot.device.common.pipeline import pipeline_ops_base, pipeline_thread
+from azure.iot.device.common.pipeline import (
+    pipeline_ops_base,
+    pipeline_thread,
+    pipeline_exceptions,
+    pipeline_events_base,
+)
 from azure.iot.device.common.pipeline.pipeline_stages_base import PipelineStage
 from . import pipeline_ops_provisioning
 from azure.iot.device import exceptions
@@ -28,6 +33,62 @@ class CommonProvisioningStage(PipelineStage):
     and retrieving error, retrieving registration status, retrieving operation id
     and forming a complete result.
     """
+
+    def __init__(self):
+        super().__init__()
+        self._pending_operations = set()
+
+    @pipeline_thread.runs_on_pipeline_thread
+    def _run_op(self, op):
+        if (isinstance(op, pipeline_ops_base.DisconnectOperation) and op.hard) or isinstance(
+            op, pipeline_ops_base.ShutdownPipelineOperation
+        ):
+            pending_operations = list(self._pending_operations)
+            for pending_op in pending_operations:
+                self._stop_operation_timers(pending_op)
+
+            def on_stop_complete(op, error):
+                self._cancel_pending_operations(pending_operations)
+
+            op.add_callback(on_stop_complete)
+
+        self.send_op_down(op)
+
+    @pipeline_thread.runs_on_pipeline_thread
+    def _cancel_pending_operations(self, pending_operations):
+        for pending_op in pending_operations:
+            if not pending_op.completed:
+                pending_op.complete(
+                    error=pipeline_exceptions.OperationCancelled(
+                        "Provisioning operation cancelled by pipeline disconnection"
+                    )
+                )
+
+    @pipeline_thread.runs_on_pipeline_thread
+    def _handle_pipeline_event(self, event):
+        if isinstance(event, pipeline_events_base.DisconnectedEvent) and event.hard:
+            self._cancel_pending_operations(list(self._pending_operations))
+        self.send_event_up(event)
+
+    @pipeline_thread.runs_on_pipeline_thread
+    def _track_operation(self, op):
+        if op not in self._pending_operations:
+            self._pending_operations.add(op)
+            op.add_callback(self._on_operation_complete)
+
+    @pipeline_thread.runs_on_pipeline_thread
+    def _on_operation_complete(self, op, error):
+        self._pending_operations.discard(op)
+        self._stop_operation_timers(op)
+
+    @pipeline_thread.runs_on_pipeline_thread
+    def _stop_operation_timers(self, op):
+        self._clear_timeout_timer(op, None)
+        for timer_name in ("polling_timer", "retry_after_timer"):
+            timer = getattr(op, timer_name)
+            if timer:
+                timer.cancel()
+                setattr(op, timer_name, None)
 
     @pipeline_thread.runs_on_pipeline_thread
     def _clear_timeout_timer(self, op, error):
@@ -103,6 +164,11 @@ class CommonProvisioningStage(PipelineStage):
 
         @pipeline_thread.invoke_on_pipeline_thread_nowait
         def do_retry_after():
+            if (
+                original_provisioning_op.completed
+                or original_provisioning_op.retry_after_timer is None
+            ):
+                return
             this = self_weakref()
             logger.info(
                 "{stage_name}({op_name}): retrying".format(
@@ -111,7 +177,6 @@ class CommonProvisioningStage(PipelineStage):
             )
             original_provisioning_op.retry_after_timer.cancel()
             original_provisioning_op.retry_after_timer = None
-            original_provisioning_op.completed = False
             this.run_op(original_provisioning_op)
 
         logger.info(
@@ -171,11 +236,16 @@ class PollingStatusStage(CommonProvisioningStage):
     @pipeline_thread.runs_on_pipeline_thread
     def _run_op(self, op):
         if isinstance(op, pipeline_ops_provisioning.PollStatusOperation):
+            if op.completed:
+                return
+            self._track_operation(op)
             query_status_op = op
             self_weakref = weakref.ref(self)
 
             @pipeline_thread.invoke_on_pipeline_thread_nowait
             def query_timeout():
+                if query_status_op.completed or query_status_op.provisioning_timeout_timer is None:
+                    return
                 this = self_weakref()
                 logger.info(
                     "{stage_name}({op_name}): returning timeout error".format(
@@ -199,6 +269,8 @@ class PollingStatusStage(CommonProvisioningStage):
             query_status_op.provisioning_timeout_timer.start()
 
             def on_query_response(op, error):
+                if query_status_op.completed:
+                    return
                 self._clear_timeout_timer(query_status_op, error)
                 logger.debug(
                     "{stage_name}({op_name}): Received response with status code {status_code} for PollStatusOperation with operation id {oper_id}".format(
@@ -238,6 +310,11 @@ class PollingStatusStage(CommonProvisioningStage):
 
                             @pipeline_thread.invoke_on_pipeline_thread_nowait
                             def do_polling():
+                                if (
+                                    query_status_op.completed
+                                    or query_status_op.polling_timer is None
+                                ):
+                                    return
                                 this = self_weakref()
                                 logger.info(
                                     "{stage_name}({op_name}): retrying".format(
@@ -246,7 +323,6 @@ class PollingStatusStage(CommonProvisioningStage):
                                 )
                                 query_status_op.polling_timer.cancel()
                                 query_status_op.polling_timer = None
-                                query_status_op.completed = False
                                 this.run_op(query_status_op)
 
                             logger.debug(
@@ -309,11 +385,19 @@ class RegistrationStage(CommonProvisioningStage):
     @pipeline_thread.runs_on_pipeline_thread
     def _run_op(self, op):
         if isinstance(op, pipeline_ops_provisioning.RegisterOperation):
+            if op.completed:
+                return
+            self._track_operation(op)
             initial_register_op = op
             self_weakref = weakref.ref(self)
 
             @pipeline_thread.invoke_on_pipeline_thread_nowait
             def register_timeout():
+                if (
+                    initial_register_op.completed
+                    or initial_register_op.provisioning_timeout_timer is None
+                ):
+                    return
                 this = self_weakref()
                 logger.info(
                     "{stage_name}({op_name}): returning timeout error".format(
@@ -337,6 +421,8 @@ class RegistrationStage(CommonProvisioningStage):
             initial_register_op.provisioning_timeout_timer.start()
 
             def on_registration_response(op, error):
+                if initial_register_op.completed:
+                    return
                 self._clear_timeout_timer(initial_register_op, error)
                 logger.debug(
                     "{stage_name}({op_name}): Received response with status code {status_code} for RegisterOperation".format(
@@ -376,6 +462,11 @@ class RegistrationStage(CommonProvisioningStage):
 
                             @pipeline_thread.invoke_on_pipeline_thread_nowait
                             def do_query_after_interval():
+                                if (
+                                    initial_register_op.completed
+                                    or initial_register_op.polling_timer is None
+                                ):
+                                    return
                                 this = self_weakref()
                                 initial_register_op.polling_timer.cancel()
                                 initial_register_op.polling_timer = None

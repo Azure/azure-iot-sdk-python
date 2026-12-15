@@ -157,6 +157,7 @@ class TestProvisioningMQTTTranslationStageRunOpWithRequestOperationRegister(
         assert isinstance(new_op, pipeline_ops_mqtt.MQTTPublishOperation)
         assert new_op.topic == mock_mqtt_topic.get_register_topic_for_publish.return_value
         assert new_op.payload == op.request_body
+        assert new_op.qos == 1
 
     @pytest.mark.it("Completes the original op upon completion of the new MQTTPublishOperation")
     def test_complete_resulting_op(self, stage, op, op_error):
@@ -214,6 +215,7 @@ class TestProvisioningMQTTTranslationStageRunOpWithRequestOperationQuery(
         assert isinstance(new_op, pipeline_ops_mqtt.MQTTPublishOperation)
         assert new_op.topic == mock_mqtt_topic.get_query_topic_for_publish.return_value
         assert new_op.payload == op.request_body
+        assert new_op.qos == 1
 
     @pytest.mark.it("Completes the original op upon completion of the new MQTTPublishOperation")
     def test_complete_resulting_op(self, stage, op, op_error):

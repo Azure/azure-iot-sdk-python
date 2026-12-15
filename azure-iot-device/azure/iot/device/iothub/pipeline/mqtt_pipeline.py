@@ -73,14 +73,18 @@ class MQTTPipeline(object):
             # TwinRequestResponseStage comes near the root by default because it doesn't need to be
             # after anything
             #
-            .append_stage(pipeline_stages_iothub.TwinRequestResponseStage())
+            .append_stage(pipeline_stages_iothub.TwinRequestResponseStage(self.feature_enabled))
             #
             # CoordinateRequestAndResponseStage needs to be after TwinRequestResponseStage because
             # TwinRequestResponseStage creates the request ops that CoordinateRequestAndResponseStage
             # is coordinating.  It needs to be before IoTHubMQTTTranslationStage because that stage
             # operates on ops that CoordinateRequestAndResponseStage produces
             #
-            .append_stage(pipeline_stages_base.CoordinateRequestAndResponseStage())
+            .append_stage(
+                pipeline_stages_base.CoordinateRequestAndResponseStage(
+                    response_timeout=constant.TWIN_RESPONSE_TIMEOUT, fail_on_disconnect=True
+                )
+            )
             #
             # IoTHubMQTTTranslationStage comes here because this is the point where we can translate
             # all operations directly into MQTT.  After this stage, only pipeline_stages_base stages
@@ -416,7 +420,7 @@ class MQTTPipeline(object):
         :param callback: callback which is called when request attempt is complete.
             This callback should have two parameters.  On success, this callback is called with the
             requested twin and error=None.  On failure, this callback is called with None for the
-            requested win and error set to the cause of the failure.
+            requested twin and error set to the cause of the failure.
 
         :raises: :class:`azure.iot.device.iothub.pipeline.exceptions.PipelineNotRunning` if the
             pipeline has previously been shut down
@@ -426,14 +430,14 @@ class MQTTPipeline(object):
 
         :raises: :class:`azure.iot.device.iothub.pipeline.exceptions.NoConnectionError`
         :raises: :class:`azure.iot.device.iothub.pipeline.exceptions.ProtocolClientError`
+        :raises: :class:`azure.iot.device.iothub.pipeline.exceptions.ConnectionDroppedError`
+        :raises: :class:`azure.iot.device.iothub.pipeline.exceptions.OperationTimeout`
 
         The following exceptions can be returned via the "error" parameter only if auto-connect
         is enabled in the pipeline configuration:
 
         :raises: :class:`azure.iot.device.iothub.pipeline.exceptions.ConnectionFailedError`
-        :raises: :class:`azure.iot.device.iothub.pipeline.exceptions.ConnectionDroppedError`
         :raises: :class:`azure.iot.device.iothub.pipeline.exceptions.UnauthorizedError`
-        :raises: :class:`azure.iot.device.iothub.pipeline.exceptions.OperationTimeout`
         """
         self._verify_running()
         logger.debug("Starting GetTwinOperation on the pipeline")
@@ -461,14 +465,14 @@ class MQTTPipeline(object):
 
         :raises: :class:`azure.iot.device.iothub.pipeline.exceptions.NoConnectionError`
         :raises: :class:`azure.iot.device.iothub.pipeline.exceptions.ProtocolClientError`
+        :raises: :class:`azure.iot.device.iothub.pipeline.exceptions.ConnectionDroppedError`
+        :raises: :class:`azure.iot.device.iothub.pipeline.exceptions.OperationTimeout`
 
         The following exceptions can be returned via the "error" parameter only if auto-connect
         is enabled in the pipeline configuration:
 
         :raises: :class:`azure.iot.device.iothub.pipeline.exceptions.ConnectionFailedError`
-        :raises: :class:`azure.iot.device.iothub.pipeline.exceptions.ConnectionDroppedError`
         :raises: :class:`azure.iot.device.iothub.pipeline.exceptions.UnauthorizedError`
-        :raises: :class:`azure.iot.device.iothub.pipeline.exceptions.OperationTimeout`
         """
         self._verify_running()
         logger.debug("Starting PatchTwinReportedPropertiesOperation on the pipeline")
@@ -513,20 +517,24 @@ class MQTTPipeline(object):
             raise ValueError("Invalid feature_name")
         # TODO: What about if the feature is already enabled?
 
-        def on_complete(op, error):
+        def mark_enabled(op, error):
             if error:
                 logger.warning(
                     "Subscribe for {} failed.  Not enabling feature".format(feature_name)
                 )
             else:
                 self.feature_enabled[feature_name] = True
+
+        def on_complete(op, error):
             callback(error=error)
 
-        self._pipeline.run_op(
-            pipeline_ops_base.EnableFeatureOperation(
-                feature_name=feature_name, callback=on_complete
-            )
+        op = pipeline_ops_base.EnableFeatureOperation(
+            feature_name=feature_name, callback=on_complete
         )
+        # Update readiness on the pipeline thread, before another connection event can
+        # invalidate it. Only the caller's completion runs on the callback thread.
+        op.add_callback(mark_enabled)
+        self._pipeline.run_op(op)
 
     # NOTE: Currently, this operation will retry itself indefinitely in the case of timeout
     def disable_feature(self, feature_name, callback):

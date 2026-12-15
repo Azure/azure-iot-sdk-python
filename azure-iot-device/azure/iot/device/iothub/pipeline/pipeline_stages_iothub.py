@@ -13,6 +13,7 @@ from azure.iot.device.common.pipeline import (
     pipeline_thread,
 )
 from azure.iot.device import exceptions
+from . import exceptions as pipeline_exceptions
 from . import pipeline_events_iothub, pipeline_ops_iothub
 from . import constant
 
@@ -35,28 +36,27 @@ class EnsureDesiredPropertiesStage(PipelineStage):
     @pipeline_thread.runs_on_pipeline_thread
     def _run_op(self, op):
         if self.nucleus.pipeline_configuration.ensure_desired_properties:
-            if isinstance(op, pipeline_ops_base.EnableFeatureOperation):
-                # Ensure_desired_properties enables twin patches, when true, by setting last version
-                # to -1. The ConnectedEvent handler sees this and sends a GetTwinOperation to refresh
-                # desired properties. Setting ensure_desired_properties to false causes the GetTwinOp
-                # to not be sent. The rest of the functions in this stage stem from the GetTwinOperation,
-                # so disabling ensure_desired_properties effectively disables this stage.
+            if (
+                isinstance(op, pipeline_ops_base.EnableFeatureOperation)
+                and op.feature_name == constant.TWIN_PATCHES
+            ):
+                # An auto-connect or a refused SUBSCRIBE must not trigger a background GET.
+                def on_enabled(op, error):
+                    if not error and self.last_version_seen is None:
+                        self.last_version_seen = -1
 
-                if op.feature_name == constant.TWIN_PATCHES:
-                    logger.debug(
-                        "{}: enabling twin patches.  setting last_version_seen".format(self.name)
-                    )
-                    self.last_version_seen = -1
+                op.add_callback(on_enabled)
+            elif (
+                isinstance(op, pipeline_ops_base.DisableFeatureOperation)
+                and op.feature_name == constant.TWIN_PATCHES
+            ):
+                self.last_version_seen = None
         self.send_op_down(op)
 
     @pipeline_thread.runs_on_pipeline_thread
     def _ensure_get_op(self):
         """
-        Function which makes sure we have a GetTwin operation in progress.  If we've
-        already sent one down and we're waiting for it to return, we don't want to send
-        a new one down.  This is because layers below us (especially CoordinateRequestAndResponseStage)
-        will do everything they can to ensure we get a response on the already-pending
-        GetTwinOperation.
+        Keep at most one desired-property refresh in progress.
         """
         if not self.pending_get_request:
             logger.info("{}: sending twin GET to ensure freshness".format(self.name))
@@ -78,7 +78,20 @@ class EnsureDesiredPropertiesStage(PipelineStage):
         """
 
         self.pending_get_request = None
-        if error and self.nucleus.connected:
+        if self.last_version_seen is None:
+            return
+        if isinstance(
+            error,
+            (
+                pipeline_exceptions.OperationTimeout,
+                pipeline_exceptions.OperationCancelled,
+                pipeline_exceptions.ConnectionDroppedError,
+                pipeline_exceptions.NoConnectionError,
+                pipeline_exceptions.ProtocolClientError,
+            ),
+        ):
+            logger.warning("Could not refresh desired properties: %s", error)
+        elif error and self.nucleus.connected:
             # If the GetTwinOperation failed and the client is connected, we blindly try again as
             # long as we are connected. We run the risk of repeating this forever and might need
             # to add logic to "give up" after some number of failures, but we don't have any real
@@ -114,7 +127,10 @@ class EnsureDesiredPropertiesStage(PipelineStage):
     @pipeline_thread.runs_on_pipeline_thread
     def _handle_pipeline_event(self, event):
         if self.nucleus.pipeline_configuration.ensure_desired_properties:
-            if isinstance(event, pipeline_events_iothub.TwinDesiredPropertiesPatchEvent):
+            if (
+                isinstance(event, pipeline_events_iothub.TwinDesiredPropertiesPatchEvent)
+                and self.last_version_seen is not None
+            ):
                 # remember the $version when we get a patch.
                 version = event.patch["$version"]
                 logger.debug(
@@ -141,8 +157,57 @@ class TwinRequestResponseStage(PipelineStage):
     protocol-specific receive event into an ResponseEvent event.
     """
 
+    def __init__(self, feature_enabled):
+        super().__init__()
+        self._feature_enabled = feature_enabled
+
+    @pipeline_thread.runs_on_pipeline_thread
+    def _handle_pipeline_event(self, event):
+        if isinstance(event, pipeline_events_base.DisconnectedEvent):
+            self._feature_enabled[constant.TWIN] = False
+        self.send_event_up(event)
+
     @pipeline_thread.runs_on_pipeline_thread
     def _run_op(self, op):
+        # A request arriving during a planned disconnect belongs to the next
+        # connection. Don't register it as awaiting a reply on the old one.
+        if isinstance(
+            op,
+            (
+                pipeline_ops_base.DisconnectOperation,
+                pipeline_ops_base.ReauthorizeConnectionOperation,
+            ),
+        ):
+            self._feature_enabled[constant.TWIN] = False
+
+        if (
+            isinstance(
+                op,
+                (
+                    pipeline_ops_iothub.GetTwinOperation,
+                    pipeline_ops_iothub.PatchTwinReportedPropertiesOperation,
+                ),
+            )
+            and not self._feature_enabled[constant.TWIN]
+        ):
+            # Background refreshes bypass the client, and a drop can also invalidate a
+            # subscription between the client's feature check and dispatch of the request.
+            request = op
+
+            def on_subscribed(op, error):
+                if error:
+                    request.complete(error=error)
+                else:
+                    self._feature_enabled[constant.TWIN] = True
+                    self.run_op(request)
+
+            self.send_op_down(
+                pipeline_ops_base.EnableFeatureOperation(
+                    feature_name=constant.TWIN, callback=on_subscribed
+                )
+            )
+            return
+
         def map_twin_error(error, twin_op):
             if error:
                 return error

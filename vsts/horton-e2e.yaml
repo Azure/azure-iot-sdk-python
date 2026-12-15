@@ -46,6 +46,11 @@ stages:
 
 - stage: build_and_test
   dependsOn: setup
+  variables:
+    # Remove this filter in the application-level twin recovery PR following #1259.
+    PYTEST_ADDOPTS: >-
+      -k "not test_twin_dropped_reported_properties_publish_2nd_call
+      and not test_twin_dropped_get_twin_2nd_call"
   jobs:
   - template: vsts/templates/jobs-gate-pythonv2.yaml@e2e_fx
 

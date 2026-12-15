@@ -116,7 +116,9 @@ class IoTHubMQTTTranslationStage(PipelineStage):
             # Enabling a feature gets translated into an MQTT subscribe operation
             topic = self._get_feature_subscription_topic(op.feature_name)
             worker_op = op.spawn_worker_op(
-                worker_op_type=pipeline_ops_mqtt.MQTTSubscribeOperation, topic=topic
+                worker_op_type=pipeline_ops_mqtt.MQTTSubscribeOperation,
+                topic=topic,
+                retry_on_disconnect=op.feature_name == pipeline_constant.TWIN,
             )
             self.send_op_down(worker_op)
 
@@ -135,10 +137,13 @@ class IoTHubMQTTTranslationStage(PipelineStage):
                     resource_location=op.resource_location,
                     request_id=op.request_id,
                 )
+                # A twin response, not PUBACK, confirms the request. Do not let Paho
+                # replay a PATCH that the service may already have applied.
                 worker_op = op.spawn_worker_op(
                     worker_op_type=pipeline_ops_mqtt.MQTTPublishOperation,
                     topic=topic,
                     payload=op.request_body,
+                    qos=0,
                 )
                 self.send_op_down(worker_op)
             else:

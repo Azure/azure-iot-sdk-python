@@ -432,6 +432,8 @@ class GenericIoTHubClient(AbstractIoTHubClient):
         """
         Gets the device or module twin from the Azure IoT Hub or Azure IoT Edge Hub service.
 
+        The SDK does not replay the request if the connection drops after sending it.
+
         :returns: Complete Twin as a JSON dict
         :rtype: dict
 
@@ -441,8 +443,8 @@ class GenericIoTHubClient(AbstractIoTHubClient):
             connection results in failure.
         :raises: :class:`azure.iot.device.exceptions.ConnectionDroppedError` if connection is lost
             during execution.
-        :raises: :class:`azure.iot.device.exceptions.OperationTimeout` if connection attempt
-            times out
+        :raises: :class:`azure.iot.device.exceptions.OperationTimeout` if the connection attempt
+            times out or the service does not respond within 60 seconds of sending the request.
         :raises: :class:`azure.iot.device.exceptions.NoConnectionError` if the client is not
             connected (and there is no auto-connect enabled)
         :raises: :class:`azure.iot.device.exceptions.ClientError` if there is an unexpected failure
@@ -468,6 +470,9 @@ class GenericIoTHubClient(AbstractIoTHubClient):
         If the service returns an error on the patch operation, this function will raise the
         appropriate error.
 
+        If the connection drops or the response times out, the service may already have
+        applied the patch. The SDK does not automatically resend it.
+
         :param reported_properties_patch: Twin Reported Properties patch as a JSON dict
         :type reported_properties_patch: dict
 
@@ -477,8 +482,8 @@ class GenericIoTHubClient(AbstractIoTHubClient):
             connection results in failure.
         :raises: :class:`azure.iot.device.exceptions.ConnectionDroppedError` if connection is lost
             during execution.
-        :raises: :class:`azure.iot.device.exceptions.OperationTimeout` if connection attempt
-            times out
+        :raises: :class:`azure.iot.device.exceptions.OperationTimeout` if the connection attempt
+            times out or the service does not respond within 60 seconds of sending the request.
         :raises: :class:`azure.iot.device.exceptions.NoConnectionError` if the client is not
             connected (and there is no auto-connect enabled)
         :raises: :class:`azure.iot.device.exceptions.ClientError` if there is an unexpected failure
