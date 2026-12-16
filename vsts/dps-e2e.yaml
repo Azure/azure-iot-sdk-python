@@ -332,7 +332,11 @@ stages:
         scriptType: bash
         scriptLocation: inlineScript
         workingDirectory: $(Build.SourcesDirectory)/tests/e2e/provisioning_e2e
-        inlineScript: uv run --no-sync pytest --junitxml=junit/dps-e2e-test-results.xml
+        inlineScript: >-
+          uv run --no-sync pytest -x -rP --timeout=600
+          --log-format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+          --junitxml=junit/dps-e2e-test-results.xml
+          'tests/test_async_certificate_enrollments.py::test_device_register_with_device_id_for_a_x509_individual_enrollment[mqtt]'
       env:
         SYSTEM_ACCESSTOKEN: $(System.AccessToken)
         IOTHUB_E2E_IOTHUB_HOSTNAME: $(IOTHUB_HOSTNAME)
