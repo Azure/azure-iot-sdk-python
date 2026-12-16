@@ -2,13 +2,9 @@
 # Licensed under the MIT License. See License.txt in the project root for
 # license information.
 
-import logging
 import pytest
 
 import dev_utils.leak_tracker as leak_tracker_module
-
-
-logging.getLogger("azure.iot.device.provisioning.pipeline").setLevel(logging.DEBUG)
 
 
 @pytest.hookimpl(wrapper=True)
