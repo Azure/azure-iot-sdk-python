@@ -35,8 +35,8 @@ class IoTHubPipelineConfig(BasePipelineConfig):
         :param str product_info: A custom identification string for the type of device connecting to Azure IoT Hub.
         :param bool ensure_desired_properties: Indicates if twin_patches should ensure the most
             recent desired properties patch has been received upon re-connections
-        :param int max_pending_inbound_items: Maximum number of received items waiting to be
-            handled, per handler or receive API. Items received beyond it are dropped. None means no limit.
+        :param int max_pending_inbound_items: Maximum number of received items not handled yet,
+            per handler or receive API. Items received at the limit are dropped. None means no limit.
         """
         super().__init__(hostname=hostname, **kwargs)
 

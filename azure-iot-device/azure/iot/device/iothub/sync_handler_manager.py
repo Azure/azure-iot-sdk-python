@@ -24,9 +24,6 @@ TWIN_DP_PATCH = "_on_twin_desired_properties_patch_received"
 
 # Client Event Handler Runner
 CLIENT_EVENT = "client_event"
-
-# Maximum number of simultaneous invocations of a handler function
-MAX_CONCURRENT_HANDLER_FUNCTIONS = 4
 # Client Event Names
 client_events = [CONNECTION_STATE_CHANGE, NEW_SASTOKEN_REQUIRED, BACKGROUND_EXCEPTION]
 
@@ -162,6 +159,16 @@ class AbstractHandlerManager(abc.ABC):
             # Update handler, no need to change runner
             logger.debug("Updating set handler: {}".format(handler_name))
             setattr(self, handler_name, new_handler)
+
+    def _track_handler_invocation(self, inbox, future, handler_callback):
+        """Count a handler invocation as a pending item of an inbox until it completes.
+
+        :param inbox: The Inbox the handled item was taken from.
+        :param future: The Future of the handler invocation.
+        :param handler_callback: Callback to call with the Future when it completes.
+        """
+        self._inbox_manager.track_handler_invocation(inbox, future)
+        future.add_done_callback(handler_callback)
 
     @staticmethod
     def _generate_callback_for_handler(handler_name):
@@ -321,10 +328,7 @@ class SyncHandlerManager(AbstractHandlerManager):
         # Run the handler in a threadpool, so that it cannot block other handlers (from a different task),
         # or the main client thread. The number of worker threads forms an upper bound on how many instances
         # of the same handler can be running simultaneously.
-        tpe = concurrent.futures.ThreadPoolExecutor(max_workers=MAX_CONCURRENT_HANDLER_FUNCTIONS)
-        # Only take an item to a worker when one is free, so that pending items stay in the
-        # (bounded) inbox instead of piling up in the threadpool's unbounded work queue.
-        free_workers = threading.BoundedSemaphore(MAX_CONCURRENT_HANDLER_FUNCTIONS)
+        tpe = concurrent.futures.ThreadPoolExecutor(max_workers=4)
         while True:
             handler_arg = inbox.get()
             if isinstance(handler_arg, HandlerRunnerKillerSentinel):
@@ -336,15 +340,13 @@ class SyncHandlerManager(AbstractHandlerManager):
                 )
                 tpe.shutdown()
                 break
-            free_workers.acquire()
             # NOTE: we MUST use getattr here using the handler name, as opposed to directly passing
             # the handler in order for the handler to be able to be updated without cancelling
             # the running task created for this coroutine
             handler = getattr(self, handler_name)
             logger.debug("HANDLER RUNNER ({}): Invoking handler".format(handler_name))
             fut = tpe.submit(handler, handler_arg)
-            fut.add_done_callback(lambda _: free_workers.release())
-            fut.add_done_callback(_handler_callback)
+            self._track_handler_invocation(inbox, fut, _handler_callback)
             # Free up this object so the garbage collector can free it if necessary. If we don't
             # do this, we end up keeping this object alive until the next event arrives, which
             # might be a long time. Tests would flag this as a memory leak if that happened.
@@ -376,7 +378,7 @@ class SyncHandlerManager(AbstractHandlerManager):
                     )
                 )
                 fut = tpe.submit(handler, *event.args_for_user)
-                fut.add_done_callback(_handler_callback)
+                self._track_handler_invocation(event_inbox, fut, _handler_callback)
                 # Free up this object so the garbage collector can free it if necessary. If we don't
                 # do this, we end up keeping this object alive until the next event arrives, which
                 # might be a long time. Tests would flag this as a memory leak if that happened.

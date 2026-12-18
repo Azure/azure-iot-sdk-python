@@ -170,11 +170,10 @@ class AbstractIoTHubClient(abc.ABC):
         """Helper handler that is called upon an iothub pipeline background exception"""
         handle_exceptions.handle_background_exception(e)
         if self._inbox_manager is not None:
-            client_event_inbox = self._inbox_manager.get_client_event_inbox()
             # Only add a ClientEvent to the inbox if the Handler Manager is capable of dealing with it
             if self._handler_manager.handling_client_events:
                 event = client_event.ClientEvent(client_event.BACKGROUND_EXCEPTION, e)
-                client_event_inbox.put(event)
+                self._inbox_manager.route_background_exception(event)
 
     def _check_receive_mode_is_api(self) -> None:
         """Call this function first in EVERY receive API"""
@@ -290,9 +289,10 @@ class AbstractIoTHubClient(abc.ABC):
         :param bool ensure_desired_properties: Ensure the most recent desired properties patch has
             been received upon re-connections (Default:True)
         :param int max_pending_inbound_items: Maximum number of received messages, method requests
-            or twin patches waiting to be handled, per handler or receive API. Items received while
-            the limit is reached are dropped, and on_background_exception is notified. None means
-            no limit. (Default: 100)
+            or twin patches not handled yet (waiting, or still in a running handler), per handler or
+            receive API. Items received at the limit are dropped, and on_background_exception is
+            notified. Background exceptions are also dropped while this many are not handled yet.
+            None means no limit. (Default: 100)
 
         :raises: ValueError if given an invalid connection_string.
         :raises: TypeError if given an unsupported parameter.
@@ -377,9 +377,10 @@ class AbstractIoTHubClient(abc.ABC):
         :param bool ensure_desired_properties: Ensure the most recent desired properties patch has
             been received upon re-connections (Default:True)
         :param int max_pending_inbound_items: Maximum number of received messages, method requests
-            or twin patches waiting to be handled, per handler or receive API. Items received while
-            the limit is reached are dropped, and on_background_exception is notified. None means
-            no limit. (Default: 100)
+            or twin patches not handled yet (waiting, or still in a running handler), per handler or
+            receive API. Items received at the limit are dropped, and on_background_exception is
+            notified. Background exceptions are also dropped while this many are not handled yet.
+            None means no limit. (Default: 100)
 
         :raises: TypeError if given an unsupported parameter.
         :raises: ValueError if the sastoken parameter is invalid.
@@ -604,9 +605,10 @@ class AbstractIoTHubDeviceClient(AbstractIoTHubClient):
         :param bool ensure_desired_properties: Ensure the most recent desired properties patch has
             been received upon re-connections (Default:True)
         :param int max_pending_inbound_items: Maximum number of received messages, method requests
-            or twin patches waiting to be handled, per handler or receive API. Items received while
-            the limit is reached are dropped, and on_background_exception is notified. None means
-            no limit. (Default: 100)
+            or twin patches not handled yet (waiting, or still in a running handler), per handler or
+            receive API. Items received at the limit are dropped, and on_background_exception is
+            notified. Background exceptions are also dropped while this many are not handled yet.
+            None means no limit. (Default: 100)
 
         :raises: TypeError if given an unsupported parameter.
 
@@ -669,9 +671,10 @@ class AbstractIoTHubDeviceClient(AbstractIoTHubClient):
         :param bool ensure_desired_properties: Ensure the most recent desired properties patch has
             been received upon re-connections (Default:True)
         :param int max_pending_inbound_items: Maximum number of received messages, method requests
-            or twin patches waiting to be handled, per handler or receive API. Items received while
-            the limit is reached are dropped, and on_background_exception is notified. None means
-            no limit. (Default: 100)
+            or twin patches not handled yet (waiting, or still in a running handler), per handler or
+            receive API. Items received at the limit are dropped, and on_background_exception is
+            notified. Background exceptions are also dropped while this many are not handled yet.
+            None means no limit. (Default: 100)
 
         :raises: TypeError if given an unsupported parameter.
         :raises: ValueError if the provided parameters are invalid.
@@ -765,9 +768,10 @@ class AbstractIoTHubModuleClient(AbstractIoTHubClient):
         :param int connection_retry_interval: Interval, in seconds, between attempts to
             re-establish a dropped connection (Default: 10)
         :param int max_pending_inbound_items: Maximum number of received messages, method requests
-            or twin patches waiting to be handled, per handler or receive API. Items received while
-            the limit is reached are dropped, and on_background_exception is notified. None means
-            no limit. (Default: 100)
+            or twin patches not handled yet (waiting, or still in a running handler), per handler or
+            receive API. Items received at the limit are dropped, and on_background_exception is
+            notified. Background exceptions are also dropped while this many are not handled yet.
+            None means no limit. (Default: 100)
 
         :raises: OSError if the IoT Edge container is not configured correctly.
         :raises: ValueError if debug variables are invalid.
@@ -918,9 +922,10 @@ class AbstractIoTHubModuleClient(AbstractIoTHubClient):
         :param bool ensure_desired_properties: Ensure the most recent desired properties patch has
             been received upon re-connections (Default:True)
         :param int max_pending_inbound_items: Maximum number of received messages, method requests
-            or twin patches waiting to be handled, per handler or receive API. Items received while
-            the limit is reached are dropped, and on_background_exception is notified. None means
-            no limit. (Default: 100)
+            or twin patches not handled yet (waiting, or still in a running handler), per handler or
+            receive API. Items received at the limit are dropped, and on_background_exception is
+            notified. Background exceptions are also dropped while this many are not handled yet.
+            None means no limit. (Default: 100)
 
         :raises: TypeError if given an unsupported parameter.
 

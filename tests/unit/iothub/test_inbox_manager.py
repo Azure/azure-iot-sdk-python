@@ -4,6 +4,7 @@
 # license information.
 # --------------------------------------------------------------------------
 
+import concurrent.futures
 import pytest
 import logging
 from azure.iot.device.iothub.inbox_manager import InboxManager
@@ -516,6 +517,58 @@ class TestInboxManagerRouteWithLimit(object):
         assert route_item(bounded_manager, 5)[0] is False
         assert on_inbox_overflow.call_count == 2
 
+    @pytest.mark.it("Counts running handler invocations for the inbox as pending items")
+    def test_counts_handler_invocations(self, bounded_manager, route_item):
+        _, inbox = route_item(bounded_manager, 0)
+        inbox.clear()
+        invocation = concurrent.futures.Future()
+        bounded_manager.track_handler_invocation(inbox, invocation)
+        assert route_item(bounded_manager, 1)[0] is True
+        assert route_item(bounded_manager, 2)[0] is False
+
+        invocation.set_result(None)
+
+        assert bounded_manager.count_pending_items(inbox) == 1
+        assert route_item(bounded_manager, 3)[0] is True
+
+    @pytest.mark.it("Tracks a handler invocation that already completed")
+    def test_tracks_completed_handler_invocation(self, bounded_manager, route_item):
+        _, inbox = route_item(bounded_manager, 0)
+        invocation = concurrent.futures.Future()
+        invocation.set_result(None)
+
+        bounded_manager.track_handler_invocation(inbox, invocation)
+
+        assert bounded_manager.count_pending_items(inbox) == 1
+
+    @pytest.mark.it(
+        "Reports the next overflow only after the inbox had at most half of 'max_pending_inbound_items' pending items"
+    )
+    def test_reports_again_after_half_empty(self, inbox_type, on_inbox_overflow, route_item):
+        manager = InboxManager(
+            inbox_type=inbox_type, max_pending_inbound_items=4, on_inbox_overflow=on_inbox_overflow
+        )
+        for index in range(5):
+            _, inbox = route_item(manager, index)
+        assert on_inbox_overflow.call_count == 1
+        inbox.clear()
+        invocations = [concurrent.futures.Future() for _ in range(3)]
+        for invocation in invocations:
+            manager.track_handler_invocation(inbox, invocation)
+
+        # 3 pending: more than half, so the overflow continues
+        assert route_item(manager, 5)[0] is True
+        assert route_item(manager, 6)[0] is False
+        assert on_inbox_overflow.call_count == 1
+
+        invocations[0].set_result(None)
+        invocations[1].set_result(None)
+        # 2 pending: at most half, so the overflow ends
+        assert route_item(manager, 7)[0] is True
+        assert route_item(manager, 8)[0] is True
+        assert route_item(manager, 9)[0] is False
+        assert on_inbox_overflow.call_count == 2
+
     @pytest.mark.it("Does not limit the inbox when 'max_pending_inbound_items' is None")
     def test_no_limit(self, inbox_type, route_item):
         manager = InboxManager(inbox_type=inbox_type, max_pending_inbound_items=None)
@@ -523,3 +576,46 @@ class TestInboxManagerRouteWithLimit(object):
             routed, inbox = route_item(manager, index)
             assert routed is True
         assert inbox.qsize() == 50
+
+
+@pytest.mark.describe("InboxManager - .route_background_exception()")
+class TestInboxManagerRouteBackgroundException(object):
+    @pytest.fixture
+    def on_inbox_overflow(self, mocker):
+        return mocker.MagicMock()
+
+    @pytest.fixture
+    def bounded_manager(self, inbox_type, on_inbox_overflow):
+        return InboxManager(
+            inbox_type=inbox_type, max_pending_inbound_items=2, on_inbox_overflow=on_inbox_overflow
+        )
+
+    @pytest.mark.it("Adds the event to the client event inbox")
+    def test_adds_event(self, mocker, bounded_manager):
+        event = mocker.MagicMock()
+
+        assert bounded_manager.route_background_exception(event) is True
+
+        assert event in bounded_manager.get_client_event_inbox()
+
+    @pytest.mark.it(
+        "Drops the event without reporting an overflow when the client event inbox has 'max_pending_inbound_items' pending items"
+    )
+    def test_drops_when_full(self, mocker, bounded_manager, on_inbox_overflow):
+        event_inbox = bounded_manager.get_client_event_inbox()
+        bounded_manager.route_background_exception(mocker.MagicMock())
+        bounded_manager.track_handler_invocation(event_inbox, concurrent.futures.Future())
+        event = mocker.MagicMock()
+
+        assert bounded_manager.route_background_exception(event) is False
+
+        assert event not in event_inbox
+        assert on_inbox_overflow.call_count == 0
+
+    @pytest.mark.it(
+        "Does not limit the client event inbox when 'max_pending_inbound_items' is None"
+    )
+    def test_no_limit(self, mocker, inbox_type):
+        manager = InboxManager(inbox_type=inbox_type, max_pending_inbound_items=None)
+        for _ in range(50):
+            assert manager.route_background_exception(mocker.MagicMock()) is True

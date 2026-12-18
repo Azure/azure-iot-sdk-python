@@ -12,7 +12,6 @@ from azure.iot.device.common import handle_exceptions
 from azure.iot.device.iothub import client_event
 from azure.iot.device.iothub.aio.async_handler_manager import AsyncHandlerManager
 from azure.iot.device.iothub.sync_handler_manager import (
-    MAX_CONCURRENT_HANDLER_FUNCTIONS,
     HandlerManagerException,
     HandlerRunnerKillerSentinel,
 )
@@ -456,75 +455,72 @@ class SharedReceiverHandlerPropertyTests(SharedHandlerPropertyTests):
         assert handler_checker.handler_call_count == batch_size
 
     @pytest.mark.it(
-        "Leaves items in the corresponding Inbox while the maximum number of handler function invocations are running"
+        "Counts each invocation as a pending item of the corresponding Inbox until the invocation completes"
     )
-    async def test_function_handler_items_wait_in_inbox(
-        self, mocker, handler_name, handler_manager, inbox, async_poll_until
+    @pytest.mark.parametrize("handler_kind", ["Handler function", "Handler coroutine"])
+    async def test_invocations_counted_as_pending(
+        self,
+        mocker,
+        handler_name,
+        handler_manager,
+        inbox_manager,
+        inbox,
+        async_poll_until,
+        handler_kind,
     ):
         release_handlers = threading.Event()
-        started = ThreadsafeMock()
+        if handler_kind == "Handler function":
 
-        def blocking_handler(arg):
-            started()
-            release_handlers.wait()
+            def blocking_handler(arg):
+                release_handlers.wait()
+
+        else:
+
+            async def blocking_handler(arg):
+                while not release_handlers.is_set():
+                    await asyncio.sleep(0.01)
 
         setattr(handler_manager, handler_name, blocking_handler)
-        batch_size = MAX_CONCURRENT_HANDLER_FUNCTIONS + 6
+        batch_size = 6
         for _ in range(batch_size):
             inbox.put(mocker.MagicMock())
         try:
-            await async_poll_until(
-                lambda: started.call_count >= MAX_CONCURRENT_HANDLER_FUNCTIONS,
-                timeout=SCHEDULED_COMPLETION_TIMEOUT,
-            )
-            # The runner holds one more item while it waits for a free worker
-            expected_pending = batch_size - MAX_CONCURRENT_HANDLER_FUNCTIONS - 1
-            await async_poll_until(
-                lambda: inbox.qsize() <= expected_pending, timeout=SCHEDULED_COMPLETION_TIMEOUT
-            )
-            assert inbox.qsize() == expected_pending
-            assert started.call_count == MAX_CONCURRENT_HANDLER_FUNCTIONS
+            await async_poll_until(inbox.empty, timeout=SCHEDULED_COMPLETION_TIMEOUT)
+            assert inbox_manager.count_pending_items(inbox) == batch_size
         finally:
             release_handlers.set()
         await async_poll_until(
-            lambda: started.call_count == batch_size, timeout=SCHEDULED_COMPLETION_TIMEOUT
+            lambda: inbox_manager.count_pending_items(inbox) == 0,
+            timeout=SCHEDULED_COMPLETION_TIMEOUT,
         )
 
     @pytest.mark.it(
-        "Leaves items in the corresponding Inbox while 'max_pending_inbound_items' handler coroutine invocations are running"
+        "Lets a handler coroutine stop the handlers while 'max_pending_inbound_items' items are pending"
     )
-    async def test_coroutine_handler_items_wait_in_inbox(
+    async def test_coroutine_stops_handlers_when_full(
         self, mocker, handler_name, handler_manager, inbox_manager, inbox, async_poll_until
     ):
-        inbox_manager.max_pending_inbound_items = 3
-        release_handlers = threading.Event()
-        started = ThreadsafeMock()
+        # Like disconnect(), stop() blocks the handler loop until the runners exit
+        inbox_manager.max_pending_inbound_items = 1
+        stop_returned = threading.Event()
+        invocation_count = ThreadsafeMock()
 
-        async def blocking_handler(arg):
-            started()
-            while not release_handlers.is_set():
-                await asyncio.sleep(0.01)
+        async def stopping_handler(arg):
+            invocation_count()
+            if invocation_count.call_count == 1:
+                while inbox.empty() and invocation_count.call_count < 2:
+                    await asyncio.sleep(0.01)
+                handler_manager.stop(receiver_handlers_only=True)
+                stop_returned.set()
 
-        setattr(handler_manager, handler_name, blocking_handler)
-        batch_size = 10
-        for _ in range(batch_size):
-            inbox.put(mocker.MagicMock())
-        try:
-            await async_poll_until(
-                lambda: started.call_count >= 3, timeout=SCHEDULED_COMPLETION_TIMEOUT
-            )
-            # The runner holds one more item while it waits for a free slot
-            expected_pending = batch_size - 3 - 1
-            await async_poll_until(
-                lambda: inbox.qsize() <= expected_pending, timeout=SCHEDULED_COMPLETION_TIMEOUT
-            )
-            assert inbox.qsize() == expected_pending
-            assert started.call_count == 3
-        finally:
-            release_handlers.set()
+        setattr(handler_manager, handler_name, stopping_handler)
+        inbox.put(mocker.MagicMock())
         await async_poll_until(
-            lambda: started.call_count == batch_size, timeout=SCHEDULED_COMPLETION_TIMEOUT
+            lambda: invocation_count.call_count == 1, timeout=SCHEDULED_COMPLETION_TIMEOUT
         )
+        inbox.put(mocker.MagicMock())
+
+        await async_poll_until(stop_returned.is_set, timeout=SCHEDULED_COMPLETION_TIMEOUT)
 
     @pytest.mark.it(
         "Is invoked for every item already in the corresponding Inbox at the moment of handler removal"
@@ -721,6 +717,46 @@ class SharedClientEventHandlerPropertyTests(SharedHandlerPropertyTests):
     @pytest.fixture
     def inbox(self, inbox_manager):
         return inbox_manager.get_client_event_inbox()
+
+    @pytest.mark.it(
+        "Counts each invocation as a pending item of the Client Event Inbox until the invocation completes"
+    )
+    @pytest.mark.parametrize("handler_kind", ["Handler function", "Handler coroutine"])
+    async def test_invocations_counted_as_pending(
+        self,
+        handler_name,
+        handler_manager,
+        inbox_manager,
+        inbox,
+        event,
+        async_poll_until,
+        handler_kind,
+    ):
+        release_handlers = threading.Event()
+        if handler_kind == "Handler function":
+
+            def blocking_handler(*args):
+                release_handlers.wait()
+
+        else:
+
+            async def blocking_handler(*args):
+                while not release_handlers.is_set():
+                    await asyncio.sleep(0.01)
+
+        setattr(handler_manager, handler_name, blocking_handler)
+        batch_size = 6
+        for _ in range(batch_size):
+            inbox.put(event)
+        try:
+            await async_poll_until(inbox.empty, timeout=SCHEDULED_COMPLETION_TIMEOUT)
+            assert inbox_manager.count_pending_items(inbox) == batch_size
+        finally:
+            release_handlers.set()
+        await async_poll_until(
+            lambda: inbox_manager.count_pending_items(inbox) == 0,
+            timeout=SCHEDULED_COMPLETION_TIMEOUT,
+        )
 
     @pytest.mark.it(
         "Creates and stores a Future for the Client Event handler runner when value is set to a function or coroutine if the Client Event handler runner does not already exist"

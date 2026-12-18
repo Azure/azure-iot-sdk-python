@@ -9,7 +9,6 @@ import threading
 from azure.iot.device.common import handle_exceptions
 from azure.iot.device.iothub import client_event
 from azure.iot.device.iothub.sync_handler_manager import (
-    MAX_CONCURRENT_HANDLER_FUNCTIONS,
     SyncHandlerManager,
     HandlerManagerException,
     HandlerRunnerKillerSentinel,
@@ -396,35 +395,25 @@ class SharedReceiverHandlerPropertyTests(SharedHandlerPropertyTests):
         assert mock_handler.call_count == batch_size
 
     @pytest.mark.it(
-        "Leaves items in the corresponding Inbox while the maximum number of handler invocations are running"
+        "Counts each invocation as a pending item of the corresponding Inbox until the invocation completes"
     )
-    def test_items_wait_in_inbox(self, mocker, handler_name, handler_manager, inbox, poll_until):
+    def test_invocations_counted_as_pending(
+        self, mocker, handler_name, handler_manager, inbox_manager, inbox, poll_until
+    ):
         release_handlers = threading.Event()
-        started = ThreadsafeMock()
-
-        def blocking_handler(arg):
-            started()
-            release_handlers.wait()
-
-        setattr(handler_manager, handler_name, blocking_handler)
-        batch_size = MAX_CONCURRENT_HANDLER_FUNCTIONS + 6
+        setattr(handler_manager, handler_name, lambda arg: release_handlers.wait())
+        batch_size = 6
         for _ in range(batch_size):
             inbox.put(mocker.MagicMock())
         try:
-            poll_until(
-                lambda: started.call_count >= MAX_CONCURRENT_HANDLER_FUNCTIONS,
-                timeout=SCHEDULED_COMPLETION_TIMEOUT,
-            )
-            # The runner holds one more item while it waits for a free worker
-            expected_pending = batch_size - MAX_CONCURRENT_HANDLER_FUNCTIONS - 1
-            poll_until(
-                lambda: inbox.qsize() <= expected_pending, timeout=SCHEDULED_COMPLETION_TIMEOUT
-            )
-            assert inbox.qsize() == expected_pending
-            assert started.call_count == MAX_CONCURRENT_HANDLER_FUNCTIONS
+            poll_until(inbox.empty, timeout=SCHEDULED_COMPLETION_TIMEOUT)
+            assert inbox_manager.count_pending_items(inbox) == batch_size
         finally:
             release_handlers.set()
-        poll_until(lambda: started.call_count == batch_size, timeout=SCHEDULED_COMPLETION_TIMEOUT)
+        poll_until(
+            lambda: inbox_manager.count_pending_items(inbox) == 0,
+            timeout=SCHEDULED_COMPLETION_TIMEOUT,
+        )
 
     @pytest.mark.it(
         "Is invoked for every item already in the corresponding Inbox at the moment of handler removal"
@@ -573,6 +562,27 @@ class SharedClientEventHandlerPropertyTests(SharedHandlerPropertyTests):
     @pytest.fixture
     def inbox(self, inbox_manager):
         return inbox_manager.get_client_event_inbox()
+
+    @pytest.mark.it(
+        "Counts each invocation as a pending item of the Client Event Inbox until the invocation completes"
+    )
+    def test_invocations_counted_as_pending(
+        self, handler_name, handler_manager, inbox_manager, inbox, event, poll_until
+    ):
+        release_handlers = threading.Event()
+        setattr(handler_manager, handler_name, lambda *args: release_handlers.wait())
+        batch_size = 6
+        for _ in range(batch_size):
+            inbox.put(event)
+        try:
+            poll_until(inbox.empty, timeout=SCHEDULED_COMPLETION_TIMEOUT)
+            assert inbox_manager.count_pending_items(inbox) == batch_size
+        finally:
+            release_handlers.set()
+        poll_until(
+            lambda: inbox_manager.count_pending_items(inbox) == 0,
+            timeout=SCHEDULED_COMPLETION_TIMEOUT,
+        )
 
     @pytest.mark.it(
         "Creates and starts a daemon Thread for the Client Event handler runner when value is set to a function if the Client Event handler runner does not already exist"
