@@ -82,7 +82,11 @@ class GenericIoTHubClient(AbstractIoTHubClient):
         # in the class hierarchies of different clients. Thus, args here must be passed along as
         # **kwargs.
         super().__init__(**kwargs)
-        self._inbox_manager = InboxManager(inbox_type=AsyncClientInbox)
+        self._inbox_manager = InboxManager(
+            inbox_type=AsyncClientInbox,
+            max_pending_inbound_items=self._mqtt_pipeline.pipeline_configuration.max_pending_inbound_items,
+            on_inbox_overflow=self._on_background_exception,
+        )
         self._handler_manager = async_handler_manager.AsyncHandlerManager(self._inbox_manager)
 
         # Set pipeline handlers for client events

@@ -6,9 +6,11 @@
 
 import pytest
 import time
+import types
 import urllib
 from azure.iot.device.iothub.models import Message, MethodResponse, MethodRequest
 from azure.iot.device.common.models.x509 import X509
+from azure.iot.device.iothub.pipeline.config import DEFAULT_MAX_PENDING_INBOUND_ITEMS
 
 
 """---Constants---"""
@@ -192,6 +194,10 @@ def mock_edge_hsm(mocker):
 """----Shared mock pipeline fixture----"""
 
 
+def _fake_iothub_pipeline_configuration():
+    return types.SimpleNamespace(max_pending_inbound_items=DEFAULT_MAX_PENDING_INBOUND_ITEMS)
+
+
 class FakeIoTHubPipeline:
     def __init__(self):
         self.feature_enabled = {}  # This just has to be here for the spec
@@ -251,7 +257,9 @@ def mqtt_pipeline(mocker):
     """This fixture will automatically handle callbacks and should be
     used in the majority of tests.
     """
-    return mocker.MagicMock(wraps=FakeIoTHubPipeline())
+    pipeline = mocker.MagicMock(wraps=FakeIoTHubPipeline())
+    pipeline.pipeline_configuration = _fake_iothub_pipeline_configuration()
+    return pipeline
 
 
 @pytest.fixture
@@ -259,7 +267,9 @@ def mqtt_pipeline_manual_cb(mocker):
     """This fixture is for use in tests where manual triggering of a
     callback is required
     """
-    return mocker.MagicMock()
+    pipeline = mocker.MagicMock()
+    pipeline.pipeline_configuration = _fake_iothub_pipeline_configuration()
+    return pipeline
 
 
 @pytest.fixture

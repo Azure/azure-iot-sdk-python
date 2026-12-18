@@ -6,6 +6,8 @@
 """This module contains a manager for inboxes."""
 
 import logging
+import threading
+from azure.iot.device import exceptions
 
 logger = logging.getLogger(__name__)
 
@@ -19,12 +21,25 @@ class InboxManager(object):
     :ivar named_method_request_inboxes: A dictionary mapping method names to method request Inboxes.
     """
 
-    def __init__(self, inbox_type):
+    def __init__(self, inbox_type, max_pending_inbound_items=None, on_inbox_overflow=None):
         """Initializer for the InboxManager.
 
         :param inbox_type: An Inbox class that the manager will use to create Inboxes.
+        :param int max_pending_inbound_items: Maximum number of pending items per Inbox, counting
+            both the items in the Inbox and the handler invocations still running for it. Received
+            items and background exception events arriving at the limit are dropped. None means no
+            limit.
+        :param on_inbox_overflow: Optional function called with an Exception when an Inbox
+            starts dropping received items.
         """
         self._create_inbox = inbox_type
+        self.max_pending_inbound_items = max_pending_inbound_items
+        self._on_inbox_overflow = on_inbox_overflow
+        # Number of received items each Inbox dropped since its overflow started
+        self._dropped_item_counts = {}
+        # Number of running handler invocations for items taken from each Inbox
+        self._handler_invocation_counts = {}
+        self._handler_invocation_counts_lock = threading.Lock()
         self.unified_message_inbox = self._create_inbox()
         self.generic_method_request_inbox = self._create_inbox()
         self.twin_patch_inbox = self._create_inbox()
@@ -122,6 +137,98 @@ class InboxManager(object):
         for inbox in self.named_method_request_inboxes.values():
             inbox.clear()
 
+    def track_handler_invocation(self, inbox, future):
+        """Count a handler invocation as a pending item of an Inbox until it completes.
+
+        :param inbox: The Inbox the handled item was taken from.
+        :param future: The Future of the handler invocation.
+        """
+        with self._handler_invocation_counts_lock:
+            self._handler_invocation_counts[inbox] = (
+                self._handler_invocation_counts.get(inbox, 0) + 1
+            )
+
+        def stop_tracking_handler_invocation(_):
+            with self._handler_invocation_counts_lock:
+                self._handler_invocation_counts[inbox] -= 1
+
+        # Called right away (in this thread) if the invocation already completed, so this must
+        # not hold the lock
+        future.add_done_callback(stop_tracking_handler_invocation)
+
+    def count_pending_items(self, inbox):
+        """Count the items of an Inbox that are not handled yet.
+
+        :param inbox: The Inbox.
+
+        :returns: The number of items in the Inbox plus its running handler invocations.
+        """
+        with self._handler_invocation_counts_lock:
+            handler_invocation_count = self._handler_invocation_counts.get(inbox, 0)
+        return inbox.qsize() + handler_invocation_count
+
+    def _is_full(self, inbox):
+        """Check if an Inbox has max_pending_inbound_items pending items.
+
+        :param inbox: The Inbox.
+
+        :returns: Boolean indicating if the Inbox is full.
+        """
+        return (
+            self.max_pending_inbound_items is not None
+            and self.count_pending_items(inbox) >= self.max_pending_inbound_items
+        )
+
+    def _put_unless_full(self, inbox, item):
+        """Put a received item into an Inbox, or drop it if the Inbox is full.
+
+        The first item dropped since an Inbox last had at most half of max_pending_inbound_items
+        pending items is reported to on_inbox_overflow.
+
+        :param inbox: The Inbox to put the item in.
+        :param item: The received item.
+
+        :returns: Boolean indicating if the item was put in the Inbox.
+        """
+        if self._is_full(inbox):
+            dropped_count = self._dropped_item_counts.get(inbox, 0) + 1
+            self._dropped_item_counts[inbox] = dropped_count
+            if dropped_count == 1:
+                message = "Inbox holds {} unhandled items - dropping received items until it has room".format(
+                    self.max_pending_inbound_items
+                )
+                logger.warning(message)
+                if self._on_inbox_overflow:
+                    self._on_inbox_overflow(exceptions.ClientError(message))
+            else:
+                logger.debug("Inbox full - dropping received {}".format(type(item).__name__))
+            return False
+
+        if (
+            inbox in self._dropped_item_counts
+            and self.count_pending_items(inbox) <= self.max_pending_inbound_items // 2
+        ):
+            logger.warning(
+                "Inbox has room again after dropping {} items".format(
+                    self._dropped_item_counts.pop(inbox)
+                )
+            )
+        inbox.put(item)
+        return True
+
+    def route_background_exception(self, event):
+        """Put a background exception ClientEvent into the client event Inbox, unless it is full.
+
+        :param event: The background exception ClientEvent.
+
+        :returns: Boolean indicating if the event was put in the client event Inbox.
+        """
+        if self._is_full(self.client_event_inbox):
+            logger.debug("Client event inbox full - dropping background exception event")
+            return False
+        self.client_event_inbox.put(event)
+        return True
+
     def route_input_message(self, incoming_message):
         """Route an incoming input message
 
@@ -137,8 +244,7 @@ class InboxManager(object):
         input_name = incoming_message.input_name
         if self.use_unified_msg_mode:
             # Put in the unified message inbox if in simplified mode
-            self.unified_message_inbox.put(incoming_message)
-            return True
+            return self._put_unless_full(self.unified_message_inbox, incoming_message)
         else:
             # If not in simplified mode, get a specific inbox for the input
             try:
@@ -149,9 +255,8 @@ class InboxManager(object):
                 )
                 return False
             else:
-                inbox.put(incoming_message)
-                logger.debug("Input message sent to {} inbox".format(input_name))
-                return True
+                logger.debug("Routing input message to {} inbox".format(input_name))
+                return self._put_unless_full(inbox, incoming_message)
 
     def route_c2d_message(self, incoming_message):
         """Route an incoming C2D message
@@ -166,12 +271,10 @@ class InboxManager(object):
         """
         if self.use_unified_msg_mode:
             # Put in the unified message inbox if in simplified mode
-            self.unified_message_inbox.put(incoming_message)
-            return True
+            return self._put_unless_full(self.unified_message_inbox, incoming_message)
         else:
-            self.c2d_message_inbox.put(incoming_message)
-            logger.debug("C2D message sent to inbox")
-            return True
+            logger.debug("Routing C2D message to inbox")
+            return self._put_unless_full(self.c2d_message_inbox, incoming_message)
 
     def route_method_request(self, incoming_method_request):
         """Route an incoming method request to the correct method request Inbox.
@@ -187,8 +290,7 @@ class InboxManager(object):
             inbox = self.named_method_request_inboxes[incoming_method_request.name]
         except KeyError:
             inbox = self.generic_method_request_inbox
-        inbox.put(incoming_method_request)
-        return True
+        return self._put_unless_full(inbox, incoming_method_request)
 
     def route_twin_patch(self, incoming_patch):
         """Route an incoming twin patch to the twin patch Inbox.
@@ -197,6 +299,5 @@ class InboxManager(object):
 
         :returns: Boolean indicating if patch was successfully routed or not.
         """
-        self.twin_patch_inbox.put(incoming_patch)
-        logger.debug("twin patch message sent to inbox")
-        return True
+        logger.debug("Routing twin patch to inbox")
+        return self._put_unless_full(self.twin_patch_inbox, incoming_patch)

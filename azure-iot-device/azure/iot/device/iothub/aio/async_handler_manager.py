@@ -63,7 +63,7 @@ class AsyncHandlerManager(AbstractHandlerManager):
                 # do this, we end up keeping this object alive until the next event arrives, which
                 # might be a long time. Tests would flag this as a memory leak if that happened.
                 del handler_arg
-                fut.add_done_callback(_handler_callback)
+                self._track_handler_invocation(inbox, fut, _handler_callback)
             else:
                 # Run function directly in ThreadPool
                 fut = tpe.submit(handler, handler_arg)
@@ -71,7 +71,7 @@ class AsyncHandlerManager(AbstractHandlerManager):
                 # do this, we end up keeping this object alive until the next event arrives, which
                 # might be a long time. Tests would flag this as a memory leak if that happened.
                 del handler_arg
-                fut.add_done_callback(_handler_callback)
+                self._track_handler_invocation(inbox, fut, _handler_callback)
 
     async def _client_event_handler_runner(self):
         """Run infinite loop that waits for the client event inbox to receive an event from it,
@@ -113,7 +113,7 @@ class AsyncHandlerManager(AbstractHandlerManager):
                     # do this, we end up keeping this object alive until the next event arrives, which
                     # might be a long time. Tests would flag this as a memory leak if that happened.
                     del event
-                    fut.add_done_callback(_handler_callback)
+                    self._track_handler_invocation(event_inbox, fut, _handler_callback)
                 else:
                     # Run a function directly in ThreadPool
                     fut = tpe.submit(handler, *event.args_for_user)
@@ -121,7 +121,7 @@ class AsyncHandlerManager(AbstractHandlerManager):
                     # do this, we end up keeping this object alive until the next event arrives, which
                     # might be a long time. Tests would flag this as a memory leak if that happened.
                     del event
-                    fut.add_done_callback(_handler_callback)
+                    self._track_handler_invocation(event_inbox, fut, _handler_callback)
             else:
                 logger.debug(
                     "No handler for event {} set. Skipping handler invocation".format(event)

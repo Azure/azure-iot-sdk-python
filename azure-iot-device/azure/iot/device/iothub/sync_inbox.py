@@ -56,6 +56,14 @@ class AbstractInbox(abc.ABC):
         """Remove all items from the inbox."""
         pass
 
+    @abc.abstractmethod
+    def qsize(self):
+        """Returns the approximate number of items in the inbox
+
+        :returns: The number of items in the inbox
+        """
+        pass
+
 
 class SyncClientInbox(AbstractInbox):
     """Holds generic incoming data for a synchronous client.
@@ -107,6 +115,13 @@ class SyncClientInbox(AbstractInbox):
         :returns: Boolean indicating if the inbox is empty
         """
         return self._queue.empty()
+
+    def qsize(self):
+        """Returns the approximate number of items in the inbox.
+
+        :returns: The number of items in the inbox
+        """
+        return self._queue.qsize()
 
     def join(self):
         """Block until all items in the inbox have been gotten and processed.

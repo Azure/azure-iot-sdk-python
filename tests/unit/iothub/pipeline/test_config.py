@@ -79,3 +79,49 @@ class TestIoTHubPipelineConfigInstantiation(PipelineConfigInstantiationTestBase)
     def test_method_invoke(self, sastoken):
         config = IoTHubPipelineConfig(device_id=device_id, hostname=hostname, sastoken=sastoken)
         assert config.method_invoke is False
+
+    @pytest.mark.it(
+        "Instantiates with the 'max_pending_inbound_items' attribute set to the provided 'max_pending_inbound_items' parameter"
+    )
+    @pytest.mark.parametrize("value", [1, 500, None])
+    def test_max_pending_inbound_items_set(self, sastoken, value):
+        config = IoTHubPipelineConfig(
+            device_id=device_id,
+            hostname=hostname,
+            sastoken=sastoken,
+            max_pending_inbound_items=value,
+        )
+        assert config.max_pending_inbound_items == value
+
+    @pytest.mark.it(
+        "Instantiates with the 'max_pending_inbound_items' attribute set to 100 if no 'max_pending_inbound_items' parameter is provided"
+    )
+    def test_max_pending_inbound_items_default(self, sastoken):
+        config = IoTHubPipelineConfig(device_id=device_id, hostname=hostname, sastoken=sastoken)
+        assert config.max_pending_inbound_items == 100
+
+    @pytest.mark.it(
+        "Raises TypeError if the provided 'max_pending_inbound_items' parameter is not an int or None"
+    )
+    @pytest.mark.parametrize("value", ["100", 1.5, True])
+    def test_max_pending_inbound_items_invalid_type(self, sastoken, value):
+        with pytest.raises(TypeError):
+            IoTHubPipelineConfig(
+                device_id=device_id,
+                hostname=hostname,
+                sastoken=sastoken,
+                max_pending_inbound_items=value,
+            )
+
+    @pytest.mark.it(
+        "Raises ValueError if the provided 'max_pending_inbound_items' parameter is not greater than 0"
+    )
+    @pytest.mark.parametrize("value", [0, -1])
+    def test_max_pending_inbound_items_invalid_value(self, sastoken, value):
+        with pytest.raises(ValueError):
+            IoTHubPipelineConfig(
+                device_id=device_id,
+                hostname=hostname,
+                sastoken=sastoken,
+                max_pending_inbound_items=value,
+            )
