@@ -7,7 +7,8 @@
 import pytest
 import logging
 from azure.iot.device.iothub.inbox_manager import InboxManager
-from azure.iot.device.iothub.models import MethodRequest
+from azure.iot.device import exceptions
+from azure.iot.device.iothub.models import Message, MethodRequest
 from azure.iot.device.iothub.aio.async_inbox import AsyncClientInbox
 from azure.iot.device.iothub.sync_inbox import SyncClientInbox
 
@@ -430,3 +431,95 @@ class TestInboxManagerRouteMethodRequest(object):
         # Method Request 2 was delivered to its corresponding named inbox since the method name is known
         assert method_request2 in named_method_inbox
         assert method_request2 not in generic_method_inbox
+
+
+def _route_input_message(manager, index):
+    message = Message("message {}".format(index))
+    message.input_name = "some_input"
+    manager.get_input_message_inbox("some_input")
+    return manager.route_input_message(message), manager.get_input_message_inbox("some_input")
+
+
+def _route_c2d_message(manager, index):
+    message = Message("message {}".format(index))
+    return manager.route_c2d_message(message), manager.get_c2d_message_inbox()
+
+
+def _route_unified_message(manager, index):
+    manager.use_unified_msg_mode = True
+    message = Message("message {}".format(index))
+    return manager.route_c2d_message(message), manager.get_unified_message_inbox()
+
+
+def _route_method_request(manager, index):
+    request = MethodRequest(request_id=str(index), name="some_method", payload=None)
+    return manager.route_method_request(request), manager.get_method_request_inbox()
+
+
+def _route_twin_patch(manager, index):
+    return manager.route_twin_patch({"index": index}), manager.get_twin_patch_inbox()
+
+
+@pytest.mark.describe("InboxManager - routing with a 'max_pending_inbound_items' limit")
+@pytest.mark.parametrize(
+    "route_item",
+    [
+        _route_input_message,
+        _route_c2d_message,
+        _route_unified_message,
+        _route_method_request,
+        _route_twin_patch,
+    ],
+    ids=["Input message", "C2D message", "Unified message", "Method request", "Twin patch"],
+)
+class TestInboxManagerRouteWithLimit(object):
+    @pytest.fixture
+    def on_inbox_overflow(self, mocker):
+        return mocker.MagicMock()
+
+    @pytest.fixture
+    def bounded_manager(self, inbox_type, on_inbox_overflow):
+        return InboxManager(
+            inbox_type=inbox_type, max_pending_inbound_items=2, on_inbox_overflow=on_inbox_overflow
+        )
+
+    @pytest.mark.it(
+        "Drops the received item and reports a ClientError via 'on_inbox_overflow' when the inbox holds 'max_pending_inbound_items' items"
+    )
+    def test_drops_when_full(self, bounded_manager, on_inbox_overflow, route_item):
+        assert route_item(bounded_manager, 0)[0] is True
+        assert route_item(bounded_manager, 1)[0] is True
+        assert on_inbox_overflow.call_count == 0
+
+        routed, inbox = route_item(bounded_manager, 2)
+
+        assert routed is False
+        assert inbox.qsize() == 2
+        assert on_inbox_overflow.call_count == 1
+        assert isinstance(on_inbox_overflow.call_args[0][0], exceptions.ClientError)
+
+    @pytest.mark.it("Reports only the first item dropped while the inbox stays full")
+    def test_reports_once_per_overflow(self, bounded_manager, on_inbox_overflow, route_item):
+        for index in range(10):
+            route_item(bounded_manager, index)
+
+        assert on_inbox_overflow.call_count == 1
+
+    @pytest.mark.it("Accepts items again once the inbox has room, and reports the next overflow")
+    def test_accepts_after_room(self, bounded_manager, on_inbox_overflow, route_item):
+        for index in range(3):
+            _, inbox = route_item(bounded_manager, index)
+        inbox.clear()
+
+        assert route_item(bounded_manager, 3)[0] is True
+        route_item(bounded_manager, 4)
+        assert route_item(bounded_manager, 5)[0] is False
+        assert on_inbox_overflow.call_count == 2
+
+    @pytest.mark.it("Does not limit the inbox when 'max_pending_inbound_items' is None")
+    def test_no_limit(self, inbox_type, route_item):
+        manager = InboxManager(inbox_type=inbox_type, max_pending_inbound_items=None)
+        for index in range(50):
+            routed, inbox = route_item(manager, index)
+            assert routed is True
+        assert inbox.qsize() == 50

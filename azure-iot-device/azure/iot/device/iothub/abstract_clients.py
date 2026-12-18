@@ -46,6 +46,7 @@ def _validate_kwargs(exclude: Optional[List[str]] = [], **kwargs) -> None:
         "connection_retry",
         "connection_retry_interval",
         "ensure_desired_properties",
+        "max_pending_inbound_items",
     ]
 
     for kwarg in kwargs:
@@ -67,6 +68,7 @@ def _get_config_kwargs(**kwargs) -> Dict[str, Any]:
         "connection_retry",
         "connection_retry_interval",
         "ensure_desired_properties",
+        "max_pending_inbound_items",
     ]
 
     config_kwargs = {}
@@ -287,6 +289,10 @@ class AbstractIoTHubClient(abc.ABC):
             re-establish a dropped connection (Default: 10)
         :param bool ensure_desired_properties: Ensure the most recent desired properties patch has
             been received upon re-connections (Default:True)
+        :param int max_pending_inbound_items: Maximum number of received messages, method requests
+            or twin patches waiting to be handled, per handler or receive API. Items received while
+            the limit is reached are dropped, and on_background_exception is notified. None means
+            no limit. (Default: 100)
 
         :raises: ValueError if given an invalid connection_string.
         :raises: TypeError if given an unsupported parameter.
@@ -370,6 +376,10 @@ class AbstractIoTHubClient(abc.ABC):
             re-establish a dropped connection (Default: 10)
         :param bool ensure_desired_properties: Ensure the most recent desired properties patch has
             been received upon re-connections (Default:True)
+        :param int max_pending_inbound_items: Maximum number of received messages, method requests
+            or twin patches waiting to be handled, per handler or receive API. Items received while
+            the limit is reached are dropped, and on_background_exception is notified. None means
+            no limit. (Default: 100)
 
         :raises: TypeError if given an unsupported parameter.
         :raises: ValueError if the sastoken parameter is invalid.
@@ -593,6 +603,10 @@ class AbstractIoTHubDeviceClient(AbstractIoTHubClient):
             re-establish a dropped connection (Default: 10)
         :param bool ensure_desired_properties: Ensure the most recent desired properties patch has
             been received upon re-connections (Default:True)
+        :param int max_pending_inbound_items: Maximum number of received messages, method requests
+            or twin patches waiting to be handled, per handler or receive API. Items received while
+            the limit is reached are dropped, and on_background_exception is notified. None means
+            no limit. (Default: 100)
 
         :raises: TypeError if given an unsupported parameter.
 
@@ -654,6 +668,10 @@ class AbstractIoTHubDeviceClient(AbstractIoTHubClient):
             re-establish a dropped connection (Default: 10)
         :param bool ensure_desired_properties: Ensure the most recent desired properties patch has
             been received upon re-connections (Default:True)
+        :param int max_pending_inbound_items: Maximum number of received messages, method requests
+            or twin patches waiting to be handled, per handler or receive API. Items received while
+            the limit is reached are dropped, and on_background_exception is notified. None means
+            no limit. (Default: 100)
 
         :raises: TypeError if given an unsupported parameter.
         :raises: ValueError if the provided parameters are invalid.
@@ -746,6 +764,10 @@ class AbstractIoTHubModuleClient(AbstractIoTHubClient):
         :param bool connection_retry: Attempt to re-establish a dropped connection (Default: True)
         :param int connection_retry_interval: Interval, in seconds, between attempts to
             re-establish a dropped connection (Default: 10)
+        :param int max_pending_inbound_items: Maximum number of received messages, method requests
+            or twin patches waiting to be handled, per handler or receive API. Items received while
+            the limit is reached are dropped, and on_background_exception is notified. None means
+            no limit. (Default: 100)
 
         :raises: OSError if the IoT Edge container is not configured correctly.
         :raises: ValueError if debug variables are invalid.
@@ -895,6 +917,10 @@ class AbstractIoTHubModuleClient(AbstractIoTHubClient):
             re-establish a dropped connection (Default: 10)
         :param bool ensure_desired_properties: Ensure the most recent desired properties patch has
             been received upon re-connections (Default:True)
+        :param int max_pending_inbound_items: Maximum number of received messages, method requests
+            or twin patches waiting to be handled, per handler or receive API. Items received while
+            the limit is reached are dropped, and on_background_exception is notified. None means
+            no limit. (Default: 100)
 
         :raises: TypeError if given an unsupported parameter.
 

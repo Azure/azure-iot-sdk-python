@@ -24,6 +24,9 @@ TWIN_DP_PATCH = "_on_twin_desired_properties_patch_received"
 
 # Client Event Handler Runner
 CLIENT_EVENT = "client_event"
+
+# Maximum number of simultaneous invocations of a handler function
+MAX_CONCURRENT_HANDLER_FUNCTIONS = 4
 # Client Event Names
 client_events = [CONNECTION_STATE_CHANGE, NEW_SASTOKEN_REQUIRED, BACKGROUND_EXCEPTION]
 
@@ -318,7 +321,10 @@ class SyncHandlerManager(AbstractHandlerManager):
         # Run the handler in a threadpool, so that it cannot block other handlers (from a different task),
         # or the main client thread. The number of worker threads forms an upper bound on how many instances
         # of the same handler can be running simultaneously.
-        tpe = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+        tpe = concurrent.futures.ThreadPoolExecutor(max_workers=MAX_CONCURRENT_HANDLER_FUNCTIONS)
+        # Only take an item to a worker when one is free, so that pending items stay in the
+        # (bounded) inbox instead of piling up in the threadpool's unbounded work queue.
+        free_workers = threading.BoundedSemaphore(MAX_CONCURRENT_HANDLER_FUNCTIONS)
         while True:
             handler_arg = inbox.get()
             if isinstance(handler_arg, HandlerRunnerKillerSentinel):
@@ -330,12 +336,14 @@ class SyncHandlerManager(AbstractHandlerManager):
                 )
                 tpe.shutdown()
                 break
+            free_workers.acquire()
             # NOTE: we MUST use getattr here using the handler name, as opposed to directly passing
             # the handler in order for the handler to be able to be updated without cancelling
             # the running task created for this coroutine
             handler = getattr(self, handler_name)
             logger.debug("HANDLER RUNNER ({}): Invoking handler".format(handler_name))
             fut = tpe.submit(handler, handler_arg)
+            fut.add_done_callback(lambda _: free_workers.release())
             fut.add_done_callback(_handler_callback)
             # Free up this object so the garbage collector can free it if necessary. If we don't
             # do this, we end up keeping this object alive until the next event arrives, which
