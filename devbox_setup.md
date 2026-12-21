@@ -40,7 +40,7 @@ To test on Python 3.10 without replacing the contributor environment or installi
 uv run --isolated --python 3.10 --no-dev --group test --locked pytest tests
 ```
 
-Add `--group e2e` when an E2E job needs the service-client dependencies. CI continues to run the complete Python 3.10 through 3.14 matrix.
+Add `--group e2e` when an E2E job needs the service-client dependencies. Unit CI tests every Python version from 3.10 through 3.15.
 
 ## Environment Variables (Optional)
 
