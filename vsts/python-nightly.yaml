@@ -21,7 +21,7 @@ stages:
     - template: templates/steps-create-iothub-e2e-resources.yaml
       parameters:
         resourceNamePrefix: aziotsdkpython
-        consumerGroupCount: 11
+        consumerGroupCount: 13
 - stage: build_and_tests
   jobs:
   - job: 'Test'
@@ -43,7 +43,7 @@ stages:
       EVENTHUB_READABLE_AFTER_UNIX_SECONDS: $[stageDependencies.setup.create_iot_hub_and_dps.outputs['createAzureResources.EVENTHUB_READABLE_AFTER_UNIX_SECONDS']]
     strategy:
       # Each leg has an isolated consumer group, so all legs can run together.
-      maxParallel: 11
+      maxParallel: 13
       matrix:
         py310_windows_mqtt:
           pv: '3.10'
@@ -100,6 +100,16 @@ stages:
           transport: 'mqttws'
           imageName: 'ubuntu-22.04'
           consumerGroup: 'cg11'
+        py315_linux_mqtt:
+          pv: '3.15'
+          transport: 'mqtt'
+          imageName: 'ubuntu-22.04'
+          consumerGroup: 'cg12'
+        py315_linux_mqttws:
+          pv: '3.15'
+          transport: 'mqttws'
+          imageName: 'ubuntu-22.04'
+          consumerGroup: 'cg13'
 
 
     pool:
