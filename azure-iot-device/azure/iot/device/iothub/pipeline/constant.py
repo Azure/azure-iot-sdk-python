@@ -12,3 +12,5 @@ INPUT_MSG = "input"
 METHODS = "methods"
 TWIN = "twin"
 TWIN_PATCHES = "twin_patches"
+
+TWIN_RESPONSE_TIMEOUT = 60

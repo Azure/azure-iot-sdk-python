@@ -110,13 +110,15 @@ class TestEnsureDesiredPropertiesStageRunOpWithEnableFeatureOperationWithEnsureD
             feature_name="fake_feature_name", callback=mocker.MagicMock()
         )
 
-    @pytest.mark.it("Sets `last_version_seen` to -1 if `op.feature_name` is 'twin_patches'")
+    @pytest.mark.it("Enables refresh only after the twin patches subscription succeeds")
     def test_sets_last_version_seen(self, mocker, stage, op):
         op.feature_name = pipeline_constants.TWIN_PATCHES
         assert stage.nucleus.pipeline_configuration.ensure_desired_properties
         assert stage.last_version_seen is None
         stage.run_op(op)
 
+        assert stage.last_version_seen is None
+        op.complete()
         assert stage.last_version_seen == -1
 
     @pytest.mark.parametrize(
@@ -777,7 +779,7 @@ class TwinRequestResponseStageTestConfig(object):
 
     @pytest.fixture
     def init_kwargs(self):
-        return {}
+        return {"feature_enabled": {pipeline_constants.TWIN: True}}
 
     @pytest.fixture
     def stage(self, mocker, cls_type, init_kwargs):

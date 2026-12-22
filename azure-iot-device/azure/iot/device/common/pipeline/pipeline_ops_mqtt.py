@@ -13,12 +13,13 @@ class MQTTPublishOperation(PipelineOperation):
     This operation is in the group of MQTT operations because its attributes are very specific to the MQTT protocol.
     """
 
-    def __init__(self, topic, payload, callback):
+    def __init__(self, topic, payload, callback, qos=1):
         """
         Initializer for MQTTPublishOperation objects.
 
         :param str topic: The name of the topic to publish to
         :param str payload: The payload to publish
+        :param int qos: The MQTT delivery level for this publish. Defaults to 1.
         :param Function callback: The function that gets called when this operation is complete or has failed.
           The callback function must accept A PipelineOperation object which indicates the specific operation which
           has completed or failed.
@@ -26,6 +27,7 @@ class MQTTPublishOperation(PipelineOperation):
         super().__init__(callback=callback)
         self.topic = topic
         self.payload = payload
+        self.qos = qos
         self.needs_connection = True
         self.retry_timer = None
 
@@ -37,17 +39,19 @@ class MQTTSubscribeOperation(PipelineOperation):
     This operation is in the group of MQTT operations because its attributes are very specific to the MQTT protocol.
     """
 
-    def __init__(self, topic, callback):
+    def __init__(self, topic, callback, retry_on_disconnect=False):
         """
         Initializer for MQTTSubscribeOperation objects.
 
         :param str topic: The name of the topic to subscribe to
+        :param bool retry_on_disconnect: Reissue an interrupted subscription after reconnect.
         :param Function callback: The function that gets called when this operation is complete or has failed.
           The callback function must accept A PipelineOperation object which indicates the specific operation which
           has completed or failed.
         """
         super().__init__(callback=callback)
         self.topic = topic
+        self.retry_on_disconnect = retry_on_disconnect
         self.needs_connection = True
         self.timeout_timer = None
         self.retry_timer = None

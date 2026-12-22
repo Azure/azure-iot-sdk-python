@@ -12,7 +12,11 @@ from azure.iot.device.provisioning.pipeline import (
     pipeline_stages_provisioning,
     pipeline_ops_provisioning,
 )
-from azure.iot.device.common.pipeline import pipeline_ops_base
+from azure.iot.device.common.pipeline import (
+    pipeline_ops_base,
+    pipeline_exceptions,
+    pipeline_events_base,
+)
 from tests.unit.common.pipeline import pipeline_stage_test
 from azure.iot.device.exceptions import ServiceError
 
@@ -92,6 +96,170 @@ def op_error(request, arbitrary_exception):
         return arbitrary_exception
     else:
         return None
+
+
+@pytest.mark.describe("Provisioning stages - Stopping pipeline work")
+class TestProvisioningStageStopping(object):
+    @pytest.fixture(
+        params=[pipeline_ops_base.DisconnectOperation, pipeline_ops_base.ShutdownPipelineOperation],
+        ids=["Hard disconnect", "Shutdown"],
+    )
+    def stop_op(self, mocker, request):
+        return request.param(callback=mocker.MagicMock())
+
+    @pytest.fixture
+    def mock_timer(self, mocker):
+        return mocker.patch.object(
+            pipeline_stages_provisioning,
+            "Timer",
+            side_effect=lambda *args, **kwargs: mocker.MagicMock(),
+        )
+
+    @pytest.fixture(
+        params=[
+            pipeline_stages_provisioning.RegistrationStage,
+            pipeline_stages_provisioning.PollingStatusStage,
+        ],
+        ids=["RegistrationStage", "PollingStatusStage"],
+    )
+    def stage(self, request, mocker, mock_timer):
+        stage = request.param()
+        stage.send_op_down = mocker.MagicMock()
+        stage.send_event_up = mocker.MagicMock()
+        return stage
+
+    @pytest.fixture
+    def make_operation(self, stage, mocker):
+        def make():
+            if isinstance(stage, pipeline_stages_provisioning.RegistrationStage):
+                return pipeline_ops_provisioning.RegisterOperation(
+                    request_payload=fake_payload,
+                    registration_id=fake_registration_id,
+                    callback=mocker.MagicMock(),
+                )
+            return pipeline_ops_provisioning.PollStatusOperation(
+                operation_id=fake_operation_id,
+                request_payload=fake_payload,
+                callback=mocker.MagicMock(),
+            )
+
+        return make
+
+    @pytest.fixture
+    def pending_op(self, stage, make_operation):
+        op = make_operation()
+        stage.run_op(op)
+        return op
+
+    @pytest.mark.it("Stops timers immediately and settles pending work after lower abandonment")
+    @pytest.mark.parametrize("phase", ["response", "polling", "retry"])
+    @pytest.mark.parametrize("stop_fails", [False, True])
+    def test_aborts_pending_work(
+        self, mocker, stage, pending_op, mock_timer, phase, stop_op, stop_fails
+    ):
+        callback = pending_op.callback_stack[0]
+        if phase != "response":
+            request_op = stage.send_op_down.call_args.args[0]
+            request_op.status_code = 202 if phase == "polling" else 429
+            request_op.retry_after = "5"
+            request_op.response_body = json.dumps(
+                {"operationId": fake_operation_id, "status": "assigning"}
+            ).encode("utf-8")
+            request_op.complete()
+        timer_name = {
+            "response": "provisioning_timeout_timer",
+            "polling": "polling_timer",
+            "retry": "retry_after_timer",
+        }[phase]
+        timer = getattr(pending_op, timer_name)
+        timer_callback = mock_timer.call_args.args[1]
+
+        stage.run_op(stop_op)
+
+        assert not pending_op.completed
+        assert timer.cancel.call_count == 1
+        assert pending_op.provisioning_timeout_timer is None
+        assert pending_op.polling_timer is None
+        assert pending_op.retry_after_timer is None
+        call_count = stage.send_op_down.call_count
+
+        timer_callback()
+        stop_op.complete(error=RuntimeError("teardown failed") if stop_fails else None)
+        timer_callback()
+
+        assert pending_op.completed
+        assert isinstance(pending_op.error, pipeline_exceptions.OperationCancelled)
+        assert callback.call_count == 1
+        assert stage._pending_operations == set()
+        assert stage.send_op_down.call_count == call_count
+
+    @pytest.mark.it("Does not complete an operation again after its request worker fails")
+    def test_worker_completed_below(self, mocker, stage, pending_op, stop_op):
+        callback = pending_op.callback_stack[0]
+        request_op = stage.send_op_down.call_args.args[0]
+        stage.run_op(stop_op)
+
+        request_op.complete(error=pipeline_exceptions.OperationCancelled())
+        stop_op.complete()
+
+        assert callback.call_count == 1
+        assert stage._pending_operations == set()
+
+    @pytest.mark.it(
+        "Ignores a request response delivered after the logical operation was abandoned"
+    )
+    def test_late_response(self, mocker, stage, pending_op, arbitrary_exception, stop_op):
+        callback = pending_op.callback_stack[0]
+        request_op = stage.send_op_down.call_args.args[0]
+        stage.run_op(stop_op)
+        stop_op.complete()
+
+        request_op.complete(error=arbitrary_exception)
+
+        assert callback.call_count == 1
+        assert stage._pending_operations == set()
+
+    @pytest.mark.it("Preserves operations started after abandonment began")
+    def test_preserves_new_operation(self, mocker, stage, pending_op, make_operation, stop_op):
+        stage.run_op(stop_op)
+        new_op = make_operation()
+        stage.run_op(new_op)
+        new_timer = new_op.provisioning_timeout_timer
+
+        stop_op.complete()
+
+        assert pending_op.completed
+        assert not new_op.completed
+        assert new_timer.cancel.call_count == 0
+        assert stage._pending_operations == {new_op}
+
+    @pytest.mark.it("Preserves pending operations and timers during a soft disconnect")
+    def test_soft_disconnect(self, mocker, stage, pending_op):
+        disconnect_op = pipeline_ops_base.DisconnectOperation(callback=mocker.MagicMock())
+        disconnect_op.hard = False
+        timer = pending_op.provisioning_timeout_timer
+
+        stage.run_op(disconnect_op)
+        disconnect_op.complete()
+
+        assert not pending_op.completed
+        assert timer.cancel.call_count == 0
+        assert stage._pending_operations == {pending_op}
+
+    @pytest.mark.it("Cancels operations and timers only for a hard connection loss")
+    @pytest.mark.parametrize("hard", [False, True])
+    def test_connection_loss(self, mocker, stage, pending_op, hard):
+        event = pipeline_events_base.DisconnectedEvent(hard=hard)
+        timer = pending_op.provisioning_timeout_timer
+
+        stage.handle_pipeline_event(event)
+
+        assert pending_op.completed is hard
+        assert timer.cancel.call_count == int(hard)
+        if hard:
+            assert isinstance(pending_op.error, pipeline_exceptions.OperationCancelled)
+            assert stage._pending_operations == set()
+        assert stage.send_event_up.call_args == mocker.call(event)
 
 
 ###############################

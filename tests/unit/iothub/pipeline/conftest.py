@@ -7,6 +7,7 @@
 import pytest
 from tests.unit.common.pipeline.fixtures import (  # noqa: F401
     fake_pipeline_thread,
+    fake_pipeline_thread_queue,
     fake_non_pipeline_thread,
     arbitrary_op,
     arbitrary_event,
