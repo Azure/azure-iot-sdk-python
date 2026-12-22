@@ -10,18 +10,6 @@ from datetime import date
 from azure.iot.device import constant
 
 
-def _encode_message_data(data):
-    if isinstance(data, str):
-        return data.encode("utf-8")
-    if isinstance(data, (int, float)):
-        return str(data).encode("ascii")
-    if data is None:
-        return b""
-    if not isinstance(data, (bytes, bytearray)):
-        raise TypeError("Message data must be a string, bytes, bytearray, int, float, or None.")
-    return data
-
-
 def _get_system_properties(message):
     properties = []
     if message.output_name:
@@ -62,7 +50,20 @@ def _get_custom_properties(message):
 
 
 def _get_string_size(value):
-    return len(value.encode("utf-8"))
+    # ASCII is one byte per character in UTF-8, so avoid encoding a copy just to measure it.
+    return len(value) if value.isascii() else len(value.encode("utf-8"))
+
+
+def _get_data_size(data):
+    if data is None:
+        return 0
+    if isinstance(data, str):
+        return _get_string_size(data)
+    if isinstance(data, (int, float)):
+        return len(str(data))
+    if isinstance(data, (bytes, bytearray)):
+        return len(data)
+    raise TypeError("Message data must be a string, bytes, bytearray, int, float, or None.")
 
 
 class Message(object):
@@ -131,7 +132,7 @@ class Message(object):
             transport.
         :raises ValueError: If custom property keys are duplicated after string conversion.
         """
-        payload_size = len(_encode_message_data(self.data))
+        payload_size = _get_data_size(self.data)
         system_property_size = sum(
             _get_string_size(value) for _, value in _get_system_properties(self)
         )
