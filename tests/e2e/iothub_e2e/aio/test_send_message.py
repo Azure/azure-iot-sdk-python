@@ -8,7 +8,7 @@ import json
 import dev_utils
 import const
 import wait_helpers
-from azure.iot.device.exceptions import OperationCancelled, ClientError
+from azure.iot.device.exceptions import OperationCancelled
 
 logger = logging.getLogger(__name__)
 logger.setLevel(level=logging.INFO)
@@ -46,9 +46,8 @@ class TestSendMessage(object):
         def thing_that_cant_serialize():
             pass
 
-        with pytest.raises(ClientError) as e_info:
+        with pytest.raises(TypeError):
             await client.send_message(thing_that_cant_serialize)
-        assert isinstance(e_info.value.__cause__, TypeError)
 
     @pytest.mark.it("Can send a JSON-formatted string that isn't wrapped in a Message object")
     async def test_sends_json_string(self, client, service_helper, leak_tracker):
