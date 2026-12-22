@@ -187,6 +187,29 @@ class SharedIoTHubClientCreateMethodUserOptionTests(object):
         assert config.ensure_desired_properties is edp_value
 
     @pytest.mark.it(
+        "Sets the 'max_pending_inbound_items' user option parameter on the PipelineConfig, if provided"
+    )
+    @pytest.mark.parametrize("max_pending_value", [1, None])
+    def test_max_pending_inbound_items_option(
+        self,
+        option_test_required_patching,
+        client_create_method,
+        create_method_args,
+        mock_mqtt_pipeline_init,
+        mock_http_pipeline_init,
+        max_pending_value,
+    ):
+        client_create_method(*create_method_args, max_pending_inbound_items=max_pending_value)
+
+        # Get configuration object, and ensure it was used for both protocol pipelines
+        assert mock_mqtt_pipeline_init.call_count == 1
+        config = mock_mqtt_pipeline_init.call_args[0][0]
+        assert isinstance(config, IoTHubPipelineConfig)
+        assert config == mock_http_pipeline_init.call_args[0][0]
+
+        assert config.max_pending_inbound_items == max_pending_value
+
+    @pytest.mark.it(
         "Sets the 'websockets' user option parameter on the PipelineConfig, if provided"
     )
     @pytest.mark.parametrize("ws_value", [True, False])
@@ -431,6 +454,7 @@ class SharedIoTHubClientCreateMethodUserOptionTests(object):
         assert config.connection_retry is True
         assert config.connection_retry_interval == 10
         assert config.ensure_desired_properties is True
+        assert config.max_pending_inbound_items is None
 
 
 # TODO: consider splitting this test class up into device/module specific test classes to avoid

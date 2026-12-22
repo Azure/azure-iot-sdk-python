@@ -160,6 +160,16 @@ class AbstractHandlerManager(abc.ABC):
             logger.debug("Updating set handler: {}".format(handler_name))
             setattr(self, handler_name, new_handler)
 
+    def _track_handler_invocation(self, inbox, future, handler_callback):
+        """Count a handler invocation as a pending item of an inbox until it completes.
+
+        :param inbox: The Inbox the handled item was taken from.
+        :param future: The Future of the handler invocation.
+        :param handler_callback: Callback to call with the Future when it completes.
+        """
+        self._inbox_manager.track_handler_invocation(inbox, future)
+        future.add_done_callback(handler_callback)
+
     @staticmethod
     def _generate_callback_for_handler(handler_name):
         """Define a callback that can handle errors during handler execution"""
@@ -336,7 +346,7 @@ class SyncHandlerManager(AbstractHandlerManager):
             handler = getattr(self, handler_name)
             logger.debug("HANDLER RUNNER ({}): Invoking handler".format(handler_name))
             fut = tpe.submit(handler, handler_arg)
-            fut.add_done_callback(_handler_callback)
+            self._track_handler_invocation(inbox, fut, _handler_callback)
             # Free up this object so the garbage collector can free it if necessary. If we don't
             # do this, we end up keeping this object alive until the next event arrives, which
             # might be a long time. Tests would flag this as a memory leak if that happened.
@@ -368,7 +378,7 @@ class SyncHandlerManager(AbstractHandlerManager):
                     )
                 )
                 fut = tpe.submit(handler, *event.args_for_user)
-                fut.add_done_callback(_handler_callback)
+                self._track_handler_invocation(event_inbox, fut, _handler_callback)
                 # Free up this object so the garbage collector can free it if necessary. If we don't
                 # do this, we end up keeping this object alive until the next event arrives, which
                 # might be a long time. Tests would flag this as a memory leak if that happened.

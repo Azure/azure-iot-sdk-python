@@ -395,6 +395,27 @@ class SharedReceiverHandlerPropertyTests(SharedHandlerPropertyTests):
         assert mock_handler.call_count == batch_size
 
     @pytest.mark.it(
+        "Counts each invocation as a pending item of the corresponding Inbox until the invocation completes"
+    )
+    def test_invocations_counted_as_pending(
+        self, mocker, handler_name, handler_manager, inbox_manager, inbox, poll_until
+    ):
+        release_handlers = threading.Event()
+        setattr(handler_manager, handler_name, lambda arg: release_handlers.wait())
+        batch_size = 6
+        for _ in range(batch_size):
+            inbox.put(mocker.MagicMock())
+        try:
+            poll_until(inbox.empty, timeout=SCHEDULED_COMPLETION_TIMEOUT)
+            assert inbox_manager.count_pending_items(inbox) == batch_size
+        finally:
+            release_handlers.set()
+        poll_until(
+            lambda: inbox_manager.count_pending_items(inbox) == 0,
+            timeout=SCHEDULED_COMPLETION_TIMEOUT,
+        )
+
+    @pytest.mark.it(
         "Is invoked for every item already in the corresponding Inbox at the moment of handler removal"
     )
     def test_handler_resolve_pending_items_before_handler_removal(
@@ -541,6 +562,27 @@ class SharedClientEventHandlerPropertyTests(SharedHandlerPropertyTests):
     @pytest.fixture
     def inbox(self, inbox_manager):
         return inbox_manager.get_client_event_inbox()
+
+    @pytest.mark.it(
+        "Counts each invocation as a pending item of the Client Event Inbox until the invocation completes"
+    )
+    def test_invocations_counted_as_pending(
+        self, handler_name, handler_manager, inbox_manager, inbox, event, poll_until
+    ):
+        release_handlers = threading.Event()
+        setattr(handler_manager, handler_name, lambda *args: release_handlers.wait())
+        batch_size = 6
+        for _ in range(batch_size):
+            inbox.put(event)
+        try:
+            poll_until(inbox.empty, timeout=SCHEDULED_COMPLETION_TIMEOUT)
+            assert inbox_manager.count_pending_items(inbox) == batch_size
+        finally:
+            release_handlers.set()
+        poll_until(
+            lambda: inbox_manager.count_pending_items(inbox) == 0,
+            timeout=SCHEDULED_COMPLETION_TIMEOUT,
+        )
 
     @pytest.mark.it(
         "Creates and starts a daemon Thread for the Client Event handler runner when value is set to a function if the Client Event handler runner does not already exist"
