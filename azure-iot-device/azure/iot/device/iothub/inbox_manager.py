@@ -35,7 +35,7 @@ class InboxManager(object):
         self._create_inbox = inbox_type
         self.max_pending_inbound_items = max_pending_inbound_items
         self._on_inbox_overflow = on_inbox_overflow
-        # Number of received items each Inbox dropped since its overflow started
+        # Number of received items each Inbox dropped since it last accepted one
         self._dropped_item_counts = {}
         # Number of running handler invocations for items taken from each Inbox
         self._handler_invocation_counts = {}
@@ -179,38 +179,33 @@ class InboxManager(object):
             and self.count_pending_items(inbox) >= self.max_pending_inbound_items
         )
 
-    def _put_unless_full(self, inbox, item):
+    def _put_unless_full(self, inbox, item, item_description):
         """Put a received item into an Inbox, or drop it if the Inbox is full.
 
-        The first item dropped since an Inbox last had at most half of max_pending_inbound_items
-        pending items is reported to on_inbox_overflow.
+        Each dropped item is logged as a warning. The first item dropped since the Inbox last
+        accepted an item is also reported to on_inbox_overflow.
 
         :param inbox: The Inbox to put the item in.
         :param item: The received item.
+        :param str item_description: Description of the item for logs, e.g. "twin patch".
 
         :returns: Boolean indicating if the item was put in the Inbox.
         """
         if self._is_full(inbox):
             dropped_count = self._dropped_item_counts.get(inbox, 0) + 1
             self._dropped_item_counts[inbox] = dropped_count
-            if dropped_count == 1:
-                message = "Inbox holds {} unhandled items - dropping received items until it has room".format(
-                    self.max_pending_inbound_items
-                )
-                logger.warning(message)
-                if self._on_inbox_overflow:
-                    self._on_inbox_overflow(exceptions.ClientError(message))
-            else:
-                logger.debug("Inbox full - dropping received {}".format(type(item).__name__))
+            message = "Dropped received {}: its inbox has {} unhandled items ({} dropped since it became full)".format(
+                item_description, self.max_pending_inbound_items, dropped_count
+            )
+            logger.warning(message)
+            if dropped_count == 1 and self._on_inbox_overflow:
+                self._on_inbox_overflow(exceptions.ClientError(message))
             return False
 
-        if (
-            inbox in self._dropped_item_counts
-            and self.count_pending_items(inbox) <= self.max_pending_inbound_items // 2
-        ):
+        if inbox in self._dropped_item_counts:
             logger.warning(
-                "Inbox has room again after dropping {} items".format(
-                    self._dropped_item_counts.pop(inbox)
+                "Accepting received {} again after dropping {}".format(
+                    item_description, self._dropped_item_counts.pop(inbox)
                 )
             )
         inbox.put(item)
@@ -244,7 +239,9 @@ class InboxManager(object):
         input_name = incoming_message.input_name
         if self.use_unified_msg_mode:
             # Put in the unified message inbox if in simplified mode
-            return self._put_unless_full(self.unified_message_inbox, incoming_message)
+            return self._put_unless_full(
+                self.unified_message_inbox, incoming_message, "input message"
+            )
         else:
             # If not in simplified mode, get a specific inbox for the input
             try:
@@ -256,7 +253,9 @@ class InboxManager(object):
                 return False
             else:
                 logger.debug("Routing input message to {} inbox".format(input_name))
-                return self._put_unless_full(inbox, incoming_message)
+                return self._put_unless_full(
+                    inbox, incoming_message, "input message for {}".format(input_name)
+                )
 
     def route_c2d_message(self, incoming_message):
         """Route an incoming C2D message
@@ -271,10 +270,12 @@ class InboxManager(object):
         """
         if self.use_unified_msg_mode:
             # Put in the unified message inbox if in simplified mode
-            return self._put_unless_full(self.unified_message_inbox, incoming_message)
+            return self._put_unless_full(
+                self.unified_message_inbox, incoming_message, "C2D message"
+            )
         else:
             logger.debug("Routing C2D message to inbox")
-            return self._put_unless_full(self.c2d_message_inbox, incoming_message)
+            return self._put_unless_full(self.c2d_message_inbox, incoming_message, "C2D message")
 
     def route_method_request(self, incoming_method_request):
         """Route an incoming method request to the correct method request Inbox.
@@ -290,7 +291,11 @@ class InboxManager(object):
             inbox = self.named_method_request_inboxes[incoming_method_request.name]
         except KeyError:
             inbox = self.generic_method_request_inbox
-        return self._put_unless_full(inbox, incoming_method_request)
+        return self._put_unless_full(
+            inbox,
+            incoming_method_request,
+            "method request for {}".format(incoming_method_request.name),
+        )
 
     def route_twin_patch(self, incoming_patch):
         """Route an incoming twin patch to the twin patch Inbox.
@@ -300,4 +305,4 @@ class InboxManager(object):
         :returns: Boolean indicating if patch was successfully routed or not.
         """
         logger.debug("Routing twin patch to inbox")
-        return self._put_unless_full(self.twin_patch_inbox, incoming_patch)
+        return self._put_unless_full(self.twin_patch_inbox, incoming_patch, "twin patch")

@@ -94,11 +94,11 @@ class TestIoTHubPipelineConfigInstantiation(PipelineConfigInstantiationTestBase)
         assert config.max_pending_inbound_items == value
 
     @pytest.mark.it(
-        "Instantiates with the 'max_pending_inbound_items' attribute set to 100 if no 'max_pending_inbound_items' parameter is provided"
+        "Instantiates with the 'max_pending_inbound_items' attribute set to None if no 'max_pending_inbound_items' parameter is provided"
     )
     def test_max_pending_inbound_items_default(self, sastoken):
         config = IoTHubPipelineConfig(device_id=device_id, hostname=hostname, sastoken=sastoken)
-        assert config.max_pending_inbound_items == 100
+        assert config.max_pending_inbound_items is None
 
     @pytest.mark.it(
         "Raises TypeError if the provided 'max_pending_inbound_items' parameter is not an int or None"

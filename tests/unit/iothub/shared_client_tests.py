@@ -454,7 +454,7 @@ class SharedIoTHubClientCreateMethodUserOptionTests(object):
         assert config.connection_retry is True
         assert config.connection_retry_interval == 10
         assert config.ensure_desired_properties is True
-        assert config.max_pending_inbound_items == 100
+        assert config.max_pending_inbound_items is None
 
 
 # TODO: consider splitting this test class up into device/module specific test classes to avoid

@@ -9,7 +9,7 @@ from azure.iot.device.common.pipeline.config import BasePipelineConfig
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_MAX_PENDING_INBOUND_ITEMS = 100
+DEFAULT_MAX_PENDING_INBOUND_ITEMS = None
 
 
 class IoTHubPipelineConfig(BasePipelineConfig):

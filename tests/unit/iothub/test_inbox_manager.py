@@ -517,6 +517,24 @@ class TestInboxManagerRouteWithLimit(object):
         assert route_item(bounded_manager, 5)[0] is False
         assert on_inbox_overflow.call_count == 2
 
+    @pytest.mark.it(
+        "Reports the next overflow once the inbox accepted an item, even if nearly full"
+    )
+    def test_reports_again_after_one_accepted(self, inbox_type, on_inbox_overflow, route_item):
+        manager = InboxManager(
+            inbox_type=inbox_type, max_pending_inbound_items=4, on_inbox_overflow=on_inbox_overflow
+        )
+        for index in range(5):
+            _, inbox = route_item(manager, index)
+        inbox.clear()
+        for _ in range(3):
+            manager.track_handler_invocation(inbox, concurrent.futures.Future())
+
+        assert route_item(manager, 5)[0] is True
+        assert route_item(manager, 6)[0] is False
+
+        assert on_inbox_overflow.call_count == 2
+
     @pytest.mark.it("Counts running handler invocations for the inbox as pending items")
     def test_counts_handler_invocations(self, bounded_manager, route_item):
         _, inbox = route_item(bounded_manager, 0)
@@ -542,32 +560,22 @@ class TestInboxManagerRouteWithLimit(object):
         assert bounded_manager.count_pending_items(inbox) == 1
 
     @pytest.mark.it(
-        "Reports the next overflow only after the inbox had at most half of 'max_pending_inbound_items' pending items"
+        "Logs a warning naming the item and the number of items dropped since the inbox became full, for each dropped item"
     )
-    def test_reports_again_after_half_empty(self, inbox_type, on_inbox_overflow, route_item):
-        manager = InboxManager(
-            inbox_type=inbox_type, max_pending_inbound_items=4, on_inbox_overflow=on_inbox_overflow
-        )
-        for index in range(5):
-            _, inbox = route_item(manager, index)
-        assert on_inbox_overflow.call_count == 1
-        inbox.clear()
-        invocations = [concurrent.futures.Future() for _ in range(3)]
-        for invocation in invocations:
-            manager.track_handler_invocation(inbox, invocation)
+    def test_logs_each_drop(self, bounded_manager, route_item, caplog):
+        for index in range(2):
+            route_item(bounded_manager, index)
+        caplog.clear()
 
-        # 3 pending: more than half, so the overflow continues
-        assert route_item(manager, 5)[0] is True
-        assert route_item(manager, 6)[0] is False
-        assert on_inbox_overflow.call_count == 1
+        for index in range(2, 5):
+            route_item(bounded_manager, index)
 
-        invocations[0].set_result(None)
-        invocations[1].set_result(None)
-        # 2 pending: at most half, so the overflow ends
-        assert route_item(manager, 7)[0] is True
-        assert route_item(manager, 8)[0] is True
-        assert route_item(manager, 9)[0] is False
-        assert on_inbox_overflow.call_count == 2
+        drop_records = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(drop_records) == 3
+        for dropped_count, record in enumerate(drop_records, start=1):
+            message = record.getMessage()
+            assert message.startswith("Dropped received ")
+            assert "({} dropped since it became full)".format(dropped_count) in message
 
     @pytest.mark.it("Does not limit the inbox when 'max_pending_inbound_items' is None")
     def test_no_limit(self, inbox_type, route_item):
