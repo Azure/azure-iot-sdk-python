@@ -55,6 +55,23 @@ class HTTPTransport(object):
         ssl_context = self._create_ssl_context()
 
         class CustomSSLContextHTTPAdapter(requests.adapters.HTTPAdapter):
+            def cert_verify(self, conn, url, verify, cert):
+                # Keep verification anchored strictly to the configured ssl_context
+                # instead of letting requests load default or environment CA bundles.
+                conn.cert_reqs = ssl.CERT_REQUIRED
+                conn.ca_certs = None
+                conn.ca_cert_dir = None
+                conn.ca_cert_data = None
+
+            def build_connection_pool_key_attributes(self, request, verify, cert=None):
+                host_params, _ = super().build_connection_pool_key_attributes(
+                    request, True, None
+                )
+                return host_params, {
+                    "ssl_context": ssl_context,
+                    "cert_reqs": ssl.CERT_REQUIRED,
+                }
+
             def init_poolmanager(self, *args, **kwargs):
                 kwargs["ssl_context"] = ssl_context
                 return super().init_poolmanager(*args, **kwargs)
