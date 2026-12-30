@@ -274,6 +274,28 @@ class TestInstantiation(object):
         assert ssl_context_init_mock.call_count == 1
 
 
+    @pytest.mark.it(
+        "Preserves the custom SSLContext trust store in cert_verify without loading default CA bundles"
+    )
+    def test_http_adapter_cert_verify_preserves_custom_ssl_context(self, mocker):
+        custom_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        custom_ctx.verify_mode = ssl.CERT_REQUIRED
+        custom_ctx.check_hostname = True
+        mocker.patch.object(HTTPTransport, "_create_ssl_context", return_value=custom_ctx)
+
+        http_transport_object = HTTPTransport(hostname=fake_hostname)
+        adapter = http_transport_object._http_adapter
+
+        conn = mocker.MagicMock()
+        adapter.cert_verify(conn, "https://fake.hostname/path", verify=True, cert=None)
+
+        assert conn.cert_reqs == ssl.CERT_REQUIRED
+        assert conn.ca_certs is None
+        assert conn.ca_cert_dir is None
+        assert conn.ca_cert_data is None
+        assert custom_ctx.cert_store_stats()["x509_ca"] == 0
+
+
 @pytest.mark.describe("HTTPTransport - .request()")
 class TestRequest(object):
     @pytest.fixture(autouse=True)
